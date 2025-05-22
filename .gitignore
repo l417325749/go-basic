@@ -15,7 +15,7 @@
 *.out
 
 # Dependency directories (remove the comment below to include it)
-# vendor/
+vendor/
 
 # Go workspace file
 go.work
@@ -23,3 +23,26 @@ go.work.sum
 
 # env file
 .env
+
+# other
+.scannerwork/
+qodana.yaml
+.buildpath
+.vscode/
+.settings/
+.project
+*.patch
+.idea/
+.git/
+runtime/
+.phpintel/
+.DS_Store
+.phpunit*
+*.cache
+ive' strategy.
+app/Command/Test.php
+logs/
+docker-compose.yml
+composer.lock
+watch
+nacos/
