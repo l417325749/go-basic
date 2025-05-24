@@ -2,12 +2,13 @@ package xmysql
 
 import (
 	"fmt"
+	"time"
+
+	"github.com/l417325749/go-basic/xconf"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 	"gorm.io/plugin/dbresolver"
-	"hertz/xconf"
-	"time"
 )
 
 var (

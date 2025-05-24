@@ -2,12 +2,13 @@ package xredis
 
 import (
 	"context"
-	"github.com/dromara/carbon/v2"
-	"github.com/redis/go-redis/v9"
-	"hertz/xlog"
-	"hertz/xtrace"
 	"net"
 	"time"
+
+	"github.com/dromara/carbon/v2"
+	"github.com/l417325749/go-basic/xlog"
+	"github.com/l417325749/go-basic/xtrace"
+	"github.com/redis/go-redis/v9"
 )
 
 type HookLog struct{}

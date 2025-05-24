@@ -3,14 +3,15 @@ package xhttp
 import (
 	"context"
 	"crypto/tls"
+	"time"
+
 	"github.com/cloudwego/hertz/pkg/app/client"
 	"github.com/cloudwego/hertz/pkg/network/standard"
 	"github.com/cloudwego/hertz/pkg/protocol"
 	"github.com/dromara/carbon/v2"
 	"github.com/hertz-contrib/sse"
-	"hertz/xlog"
-	"hertz/xtrace"
-	"time"
+	"github.com/l417325749/go-basic/xlog"
+	"github.com/l417325749/go-basic/xtrace"
 )
 
 var (

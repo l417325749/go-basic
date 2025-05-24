@@ -2,8 +2,9 @@ package xredis
 
 import (
 	"fmt"
+
+	"github.com/l417325749/go-basic/xconf"
 	"github.com/redis/go-redis/v9"
-	"hertz/xconf"
 )
 
 var (

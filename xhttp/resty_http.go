@@ -1,11 +1,12 @@
 package xhttp
 
 import (
-	"github.com/spf13/cast"
-	"hertz/xlog"
-	"hertz/xtrace"
-	"resty.dev/v3"
 	"time"
+
+	"github.com/l417325749/go-basic/xlog"
+	"github.com/l417325749/go-basic/xtrace"
+	"github.com/spf13/cast"
+	"resty.dev/v3"
 )
 
 var (

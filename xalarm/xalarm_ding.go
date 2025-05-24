@@ -6,14 +6,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/cloudwego/hertz/pkg/protocol"
-	"github.com/cloudwego/hertz/pkg/protocol/consts"
-	"hertz/xhttp"
-	"hertz/xtrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cloudwego/hertz/pkg/protocol"
+	"github.com/cloudwego/hertz/pkg/protocol/consts"
+	"github.com/l417325749/go-basic/xhttp"
+	"github.com/l417325749/go-basic/xtrace"
 )
 
 type dingBuilder struct {

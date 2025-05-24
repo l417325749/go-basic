@@ -2,11 +2,12 @@ package xmysql
 
 import (
 	"context"
-	"github.com/dromara/carbon/v2"
-	"gorm.io/gorm/logger"
-	"hertz/xlog"
-	"hertz/xtrace"
 	"time"
+
+	"github.com/dromara/carbon/v2"
+	"github.com/l417325749/go-basic/xlog"
+	"github.com/l417325749/go-basic/xtrace"
+	"gorm.io/gorm/logger"
 )
 
 type DbLog struct {

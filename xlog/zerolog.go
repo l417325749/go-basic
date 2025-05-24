@@ -3,16 +3,18 @@ package xlog
 import (
 	"context"
 	"fmt"
-	"github.com/cloudwego/hertz/pkg/common/hlog"
-	"hertz/xtrace"
 	"os"
 
+	"github.com/cloudwego/hertz/pkg/common/hlog"
+	"github.com/l417325749/go-basic/xtrace"
+
+	"io"
+
 	hertzZerolog "github.com/hertz-contrib/logger/zerolog"
+	"github.com/l417325749/go-basic/xconf"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 	"gopkg.in/natefinch/lumberjack.v2"
-	"hertz/xconf"
-	"io"
 )
 
 var (

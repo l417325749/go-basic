@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"hertz/xconf"
 	"strings"
+
+	"github.com/l417325749/go-basic/xconf"
 )
 
 // config 单个配置

@@ -4,12 +4,13 @@ import (
 	"context"
 	"crypto/md5"
 	"fmt"
-	"github.com/bytedance/sonic"
-	"github.com/satori/go.uuid"
-	"github.com/spf13/cast"
 	"net"
 	"os"
 	"time"
+
+	"github.com/bytedance/sonic"
+	uuid "github.com/satori/go.uuid"
+	"github.com/spf13/cast"
 )
 
 var _hostName string
