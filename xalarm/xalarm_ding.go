@@ -4,13 +4,13 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/cloudwego/hertz/pkg/protocol"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/l417325749/go-basic/xhttp"
@@ -83,7 +83,7 @@ func (d *dingBuilder) sendRequest(token, sign string, payload map[string]any) {
 	queryValues.Add("sign", sign)
 	queryString := queryValues.Encode()
 
-	body, _ := json.Marshal(payload)
+	body, _ := sonic.Marshal(payload)
 
 	reqOne.SetMethod(consts.MethodPost)
 	reqOne.Header.SetContentTypeBytes([]byte("application/json"))

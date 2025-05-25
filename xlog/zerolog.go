@@ -3,12 +3,11 @@ package xlog
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/cloudwego/hertz/pkg/common/hlog"
 	"github.com/l417325749/go-basic/xtrace"
-
-	"io"
 
 	hertzZerolog "github.com/hertz-contrib/logger/zerolog"
 	"github.com/l417325749/go-basic/xconf"

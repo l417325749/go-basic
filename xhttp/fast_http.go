@@ -3,12 +3,12 @@ package xhttp
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"mime/multipart"
 	"os"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/dromara/carbon/v2"
 	"github.com/l417325749/go-basic/xlog"
 	"github.com/l417325749/go-basic/xtrace"
@@ -246,7 +246,7 @@ func (b *RequestBuilder) applyBody(req *fasthttp.Request) error {
 				return b.buildMultipartBody(req)
 			}
 			// 普通JSON或表单数据
-			jsonBody, err := json.Marshal(b.body)
+			jsonBody, err := sonic.Marshal(b.body)
 			if err != nil {
 				return err
 			}

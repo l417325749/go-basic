@@ -2,10 +2,10 @@ package xalarm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/bytedance/sonic"
 	"github.com/l417325749/go-basic/xconf"
 )
 
@@ -118,7 +118,7 @@ func combiningItem(message map[string]any, title string) string {
 		switch v := m1.(type) {
 		case []any, map[string]any:
 			// 如果是数组或映射，将其转换为 JSON 字符串
-			jsonData, err := json.Marshal(v)
+			jsonData, err := sonic.Marshal(v)
 			if err != nil {
 				m1Str = fmt.Sprintf("Error encoding JSON: %v", err)
 			} else {

@@ -4,12 +4,12 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/cloudwego/hertz/pkg/protocol"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/l417325749/go-basic/xhttp"
@@ -90,7 +90,7 @@ func (f *feishuBuilder) sendRequest(token, sign string, payload map[string]any) 
 		protocol.ReleaseRequest(reqOne)
 	}()
 
-	body, _ := json.Marshal(payload)
+	body, _ := sonic.Marshal(payload)
 
 	reqOne.SetMethod(consts.MethodPost)                           // set request method
 	reqOne.Header.SetContentTypeBytes([]byte("application/json")) // set request header
