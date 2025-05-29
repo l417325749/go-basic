@@ -72,33 +72,30 @@ func (d *dingBuilder) generateSign(secret string) string {
 }
 
 func (d *dingBuilder) sendRequest(token, sign string, payload map[string]any) {
-	reqOne := protocol.AcquireRequest()
+	req, res := protocol.AcquireRequest(), protocol.AcquireResponse()
 	defer func() {
-		protocol.ReleaseRequest(reqOne)
+		protocol.ReleaseRequest(req)
+		protocol.ReleaseResponse(res)
 	}()
 
-	queryValues := &url.Values{}
-	queryValues.Add("access_token", token)
-	queryValues.Add("timestamp", d.timestamp)
-	queryValues.Add("sign", sign)
-	queryString := queryValues.Encode()
+	params := url.Values{
+		"access_token": {token},
+		"timestamp":    {d.timestamp},
+		"sign":         {sign},
+	}
 
 	body, _ := sonic.Marshal(payload)
 
-	reqOne.SetMethod(consts.MethodPost)
-	reqOne.Header.SetContentTypeBytes([]byte("application/json"))
-	reqOne.Header.Add("timestamp", d.timestamp)
-	reqOne.Header.Add("sign", sign)
-	reqOne.Header.SetUserAgentBytes(nil)
-	reqOne.SetRequestURI("https://oapi.dingtalk.com/robot/send")
-	reqOne.SetQueryString(queryString)
-	reqOne.SetBody(body)
+	req.SetMethod(consts.MethodPost)
+	req.Header.SetContentTypeBytes([]byte("application/json"))
+	req.Header.Add("timestamp", d.timestamp)
+	req.Header.Add("sign", sign)
+	req.Header.SetUserAgentBytes(nil)
+	req.SetRequestURI("https://oapi.dingtalk.com/robot/send")
+	req.SetQueryString(params.Encode())
+	req.SetBody(body)
 
-	resOne := protocol.AcquireResponse()
-	defer func() {
-		protocol.ReleaseResponse(resOne)
-	}()
-	err := xhttp.DefaultHertzClient.DoTimeout(d.ctx, reqOne, resOne, time.Second*3)
+	err := xhttp.DefaultHertzClient.DoTimeout(d.ctx, req, res, time.Second*3)
 	if err != nil {
 		fmt.Println(err)
 	}

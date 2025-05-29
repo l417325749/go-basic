@@ -85,26 +85,23 @@ func (f *feishuBuilder) generateSign(secret string) string {
 }
 
 func (f *feishuBuilder) sendRequest(token, sign string, payload map[string]any) {
-	reqOne := protocol.AcquireRequest()
+	req, res := protocol.AcquireRequest(), protocol.AcquireResponse()
 	defer func() {
-		protocol.ReleaseRequest(reqOne)
+		protocol.ReleaseRequest(req)
+		protocol.ReleaseResponse(res)
 	}()
 
 	body, _ := sonic.Marshal(payload)
 
-	reqOne.SetMethod(consts.MethodPost)                           // set request method
-	reqOne.Header.SetContentTypeBytes([]byte("application/json")) // set request header
-	reqOne.Header.Add("timestamp", f.timestamp)                   // set request header
-	reqOne.Header.Add("sign", sign)                               // set request header
-	reqOne.Header.SetUserAgentBytes(nil)
-	reqOne.SetRequestURI("https://open.feishu.cn/open-apis/bot/v2/hook/" + token) // set request url
-	reqOne.SetBody(body)
+	req.SetMethod(consts.MethodPost)                           // set request method
+	req.Header.SetContentTypeBytes([]byte("application/json")) // set request header
+	req.Header.Add("timestamp", f.timestamp)                   // set request header
+	req.Header.Add("sign", sign)                               // set request header
+	req.Header.SetUserAgentBytes(nil)
+	req.SetRequestURI("https://open.feishu.cn/open-apis/bot/v2/hook/" + token) // set request url
+	req.SetBody(body)
 
-	resOne := protocol.AcquireResponse()
-	defer func() {
-		protocol.ReleaseResponse(resOne)
-	}()
-	err := xhttp.DefaultHertzClient.DoTimeout(f.ctx, reqOne, resOne, time.Second*3)
+	err := xhttp.DefaultHertzClient.DoTimeout(f.ctx, req, res, time.Second*3)
 	if err != nil {
 		fmt.Println(err)
 	}

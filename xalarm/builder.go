@@ -29,13 +29,11 @@ type baseBuilder struct {
 }
 
 func New() *baseBuilder {
-	b := &baseBuilder{
+	return &baseBuilder{
 		ctx:      context.TODO(), // 默认context
 		group:    "default",      // 默认组
 		template: "red",          // 默认红色模板
 	}
-
-	return b
 }
 
 // SetTitle 设置标题
@@ -115,14 +113,12 @@ func combiningItem(message map[string]any, title string) string {
 	}
 	for k1, m1 := range message {
 		var m1Str string
+		var err error
 		switch v := m1.(type) {
 		case []any, map[string]any:
 			// 如果是数组或映射，将其转换为 JSON 字符串
-			jsonData, err := sonic.Marshal(v)
-			if err != nil {
+			if m1Str, err = sonic.MarshalString(v); err != nil {
 				m1Str = fmt.Sprintf("Error encoding JSON: %v", err)
-			} else {
-				m1Str = string(jsonData)
 			}
 		default:
 			// 其他类型直接转换为字符串
