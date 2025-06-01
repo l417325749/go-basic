@@ -11,81 +11,137 @@ import (
 	"gorm.io/plugin/dbresolver"
 )
 
+// DBConfig 数据库配置结构
+type DBConfig struct {
+	Master          string        `mapstructure:"master"`
+	Slaves          []string      `mapstructure:"slaves"`
+	MaxIdleConns    int           `mapstructure:"maxIdleConns"`
+	MaxOpenConns    int           `mapstructure:"maxOpenConns"`
+	ConnMaxIdleTime time.Duration `mapstructure:"connMaxIdleTime"`
+	ConnMaxLifetime time.Duration `mapstructure:"connMaxLifetime"`
+}
+
 var (
-	instances map[string]*gorm.DB
+	// instances 存储所有数据库实例的映射
+	instances = make(map[string]*gorm.DB)
 )
 
+// initDB 初始化单个数据库实例
+func initDB(group string, config DBConfig) error {
+	if config.Master == "" {
+		return fmt.Errorf("master configuration is required for group %s", group)
+	}
+
+	db, err := gorm.Open(mysql.Open(config.Master), &gorm.Config{
+		SkipDefaultTransaction: true,
+		PrepareStmt:            true,
+		Logger: &DbLog{
+			LogLevel: logger.Info,
+		},
+	})
+
+	if err != nil {
+		return fmt.Errorf("failed to connect to database for group %s: %v", group, err)
+	}
+
+	// 配置从库
+	if len(config.Slaves) > 0 {
+		replicas := make([]gorm.Dialector, 0, len(config.Slaves))
+		for _, slave := range config.Slaves {
+			replicas = append(replicas, mysql.Open(slave))
+		}
+
+		err = db.Use(
+			dbresolver.Register(dbresolver.Config{
+				Sources: []gorm.Dialector{mysql.New(mysql.Config{
+					DSN: config.Master,
+				})},
+				Replicas:          replicas,
+				Policy:            dbresolver.RandomPolicy{},
+				TraceResolverMode: true,
+			}),
+		)
+		if err != nil {
+			return fmt.Errorf("failed to configure slaves for group %s: %v", group, err)
+		}
+	}
+
+	// 配置连接池
+	sqlDB, err := db.DB()
+	if err != nil {
+		return fmt.Errorf("failed to get underlying *sql.DB instance: %v", err)
+	}
+
+	// 设置连接池参数
+	if config.MaxIdleConns > 0 {
+		sqlDB.SetMaxIdleConns(config.MaxIdleConns)
+	}
+	if config.MaxOpenConns > 0 {
+		sqlDB.SetMaxOpenConns(config.MaxOpenConns)
+	}
+	if config.ConnMaxIdleTime > 0 {
+		sqlDB.SetConnMaxIdleTime(time.Minute * config.ConnMaxIdleTime)
+	}
+	if config.ConnMaxLifetime > 0 {
+		sqlDB.SetConnMaxLifetime(time.Hour * config.ConnMaxLifetime)
+	}
+
+	instances[group] = db
+	return nil
+}
+
 func init() {
-	instances = make(map[string]*gorm.DB)
-	// 获取多个 GORM 数据库实例
+	// 获取MySQL配置
 	cf := xconf.GetViper().Get("mysql")
 	mysqlConfigs, ok := cf.(map[string]any)
 	if !ok {
-		fmt.Println("mysql 配置项不是有效的 map")
+		fmt.Println("警告: mysql配置项不是有效的map结构")
 		return
 	}
 
+	// 初始化每个数据库组
 	for group, mysqlConf := range mysqlConfigs {
-		mysqlMap, _ := mysqlConf.(map[string]any)
-
-		master, _ := mysqlMap["master"].(string)
-
-		db, err := gorm.Open(mysql.Open(master), &gorm.Config{
-			SkipDefaultTransaction: true,
-			PrepareStmt:            true,
-			Logger: &DbLog{
-				LogLevel: logger.Info,
-			},
-		})
-
-		if err != nil {
-			panic(err)
+		mysqlMap, ok := mysqlConf.(map[string]any)
+		if !ok {
+			fmt.Printf("警告: 数据库组 %s 的配置格式无效\n", group)
+			continue
 		}
 
-		// 从库
-		if slaves, ok := mysqlMap["slaves"].([]any); ok && len(slaves) > 0 {
-			replicas := make([]gorm.Dialector, 0, len(slaves))
+		config := DBConfig{
+			Master: mysqlMap["master"].(string),
+		}
+
+		// 解析从库配置
+		if slaves, ok := mysqlMap["slaves"].([]any); ok {
 			for _, s := range slaves {
-				replicas = append(replicas, mysql.Open(s.(string)))
+				if slaveStr, ok := s.(string); ok {
+					config.Slaves = append(config.Slaves, slaveStr)
+				}
 			}
-
-			_ = db.Use(
-				dbresolver.Register(dbresolver.Config{
-					Sources: []gorm.Dialector{mysql.New(mysql.Config{
-						DSN: master,
-					})},
-					Replicas:          replicas,
-					Policy:            dbresolver.RandomPolicy{},
-					TraceResolverMode: true,
-				}),
-			)
 		}
 
-		// 在 GORM 上设置连接参数
-		sqlDB, err := db.DB()
-		if err != nil {
-			panic(err)
+		// 解析连接池配置
+		if maxIdleConns, ok := mysqlMap["maxIdleConns"].(int); ok {
+			config.MaxIdleConns = maxIdleConns
+		}
+		if maxOpenConns, ok := mysqlMap["maxOpenConns"].(int); ok {
+			config.MaxOpenConns = maxOpenConns
+		}
+		if connMaxIdleTime, ok := mysqlMap["connMaxIdleTime"].(time.Duration); ok {
+			config.ConnMaxIdleTime = connMaxIdleTime
+		}
+		if connMaxLifetime, ok := mysqlMap["connMaxLifetime"].(time.Duration); ok {
+			config.ConnMaxLifetime = connMaxLifetime
 		}
 
-		if maxIdleConns, ok := mysqlMap["maxIdleConns"].(int); ok && maxIdleConns > 0 {
-			sqlDB.SetMaxIdleConns(maxIdleConns)
+		// 初始化数据库实例
+		if err := initDB(group, config); err != nil {
+			fmt.Printf("初始化数据库组 %s 失败: %v\n", group, err)
 		}
-		if maxOpenConns, ok := mysqlMap["maxOpenConns"].(int); ok && maxOpenConns > 0 {
-			sqlDB.SetMaxOpenConns(maxOpenConns)
-		}
-		if connMaxIdleTime, ok := mysqlMap["connMaxIdleTime"].(time.Duration); ok && connMaxIdleTime > 0 {
-			sqlDB.SetConnMaxIdleTime(time.Minute * connMaxIdleTime)
-		}
-		// 指定连接最大存活时间。ConnMaxLifetime参数用于指定连接在连接池中最长的存活时间，即连接在连接池中的最长存活时间，超过这个时间连接将会被关闭并重新创建。
-		if connMaxLifetime, ok := mysqlMap["connMaxLifetime"].(time.Duration); ok && connMaxLifetime > 0 {
-			sqlDB.SetConnMaxLifetime(time.Hour * connMaxLifetime)
-		}
-
-		instances[group] = db
 	}
-
 }
 
+// GetDefaultInstance 获取默认数据库实例
 func GetDefaultInstance() *gorm.DB {
 	return GetInstance("default")
 }
@@ -94,7 +150,7 @@ func GetDefaultInstance() *gorm.DB {
 func GetInstance(name string) *gorm.DB {
 	db, exists := instances[name]
 	if !exists {
-		panic(fmt.Sprintf("database instance %s not found", name))
+		panic(fmt.Sprintf("数据库实例 %s 不存在", name))
 	}
 	return db
 }
