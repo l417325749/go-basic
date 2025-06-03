@@ -3,6 +3,7 @@ package xhttp
 import (
 	"context"
 	"crypto/tls"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app/client"
@@ -20,11 +21,14 @@ var (
 	clientCfg             = &tls.Config{
 		InsecureSkipVerify: true,
 	}
+	once sync.Once
 )
 
-func init() {
-	initDefaultHertzClient()
-	initDefaultHertzSseClient()
+func InitDefaultHertzClient() {
+	once.Do(func() {
+		initDefaultHertzClient()
+		initDefaultHertzSseClient()
+	})
 }
 
 // https://github.com/cloudwego/hertz-examples/blob/main/client/send_request/main.go

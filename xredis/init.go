@@ -3,13 +3,15 @@ package xredis
 import (
 	"context"
 	"fmt"
-
 	"github.com/l417325749/go-basic/xconf"
+	"sync"
+
+	"github.com/mitchellh/mapstructure"
 	"github.com/redis/go-redis/v9"
 )
 
-// RedisConfig Redis配置结构
-type RedisConfig struct {
+// redisConfig Redis配置结构
+type redisConfig struct {
 	Addr           string `mapstructure:"addr"`
 	Password       string `mapstructure:"password"`
 	DB             int    `mapstructure:"db"`
@@ -22,10 +24,11 @@ type RedisConfig struct {
 var (
 	// instances 存储所有Redis实例的映射
 	instances = make(map[string]*redis.Client)
+	once      sync.Once
 )
 
 // initRedisClient 初始化单个Redis客户端实例
-func initRedisClient(group string, config RedisConfig) (*redis.Client, error) {
+func initRedisClient(group string, config redisConfig) (*redis.Client, error) {
 	if config.Addr == "" {
 		return nil, fmt.Errorf("redis 地址配置为 group %s 必填", group)
 	}
@@ -53,37 +56,29 @@ func initRedisClient(group string, config RedisConfig) (*redis.Client, error) {
 	return client, nil
 }
 
-func init() {
-	// 获取多个redis实例
-	cf := xconf.GetViper().Get("redis")
-	if cf == nil {
-		fmt.Println("警告: 配置文件中未找到 'redis' 配置项")
-		return
-	}
-
-	redisConfigs, ok := cf.(map[string]any)
-	if !ok {
-		fmt.Println("警告: redis 配置项不是有效的 map 结构")
-		return
-	}
-
-	for group := range redisConfigs {
-		var config RedisConfig
-		// 使用 viper UnmarshalKey 解析配置到 RedisConfig 结构体
-		if err := xconf.GetViper().UnmarshalKey(fmt.Sprintf("redis.%s", group), &config); err != nil {
-			fmt.Printf("警告: 解析 Redis 组 %s 配置失败: %v\n", group, err)
-			continue
+func Init() {
+	once.Do(func() {
+		// 获取多个redis实例
+		cf := xconf.Get("redis")
+		if cf == nil {
+			fmt.Println("警告: 配置文件中未找到 'redis' 配置项")
+			return
 		}
 
-		// 初始化 Redis 客户端
-		client, err := initRedisClient(group, config)
-		if err != nil {
-			fmt.Printf("初始化 Redis 组 %s 失败: %v\n", group, err)
-			continue
-		}
+		var redisConfigs map[string]redisConfig
+		_ = mapstructure.Decode(cf, &redisConfigs)
 
-		instances[group] = client
-	}
+		for rg, rc := range redisConfigs {
+			// 初始化 Redis 客户端
+			client, err := initRedisClient(rg, rc)
+			if err != nil {
+				fmt.Printf("初始化 Redis 组 %s 失败: %v\n", rg, err)
+				continue
+			}
+
+			instances[rg] = client
+		}
+	})
 }
 
 func GetDefaultInstance() *redis.Client {

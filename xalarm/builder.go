@@ -57,17 +57,15 @@ func (b *baseBuilder) logDebug() {
 }
 
 func (b *baseBuilder) Send() {
-	alarm := xconf.GetViper().Sub("alarm." + b.group) // 获取子配置
+	alarmGroup := xconf.Get("alarm").(map[string]config)
+	alarmConf, exist := alarmGroup[b.group]
 	// 检查子配置是否存在（避免 nil Viper 实例）
-	if alarm == nil {
+	if !exist || alarmConf.Enabled {
 		b.logDebug()
 		return
 	}
 
-	if err := alarm.Unmarshal(&b.conf); err != nil {
-		b.logDebug()
-		return
-	}
+	b.conf = alarmConf
 
 	if factory, ok := notifierFactories[b.conf.Type]; ok {
 		factory(b).SendDo()

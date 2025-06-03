@@ -8,6 +8,7 @@ require (
 	github.com/dromara/carbon/v2 v2.6.6
 	github.com/hertz-contrib/logger/zerolog v1.0.0
 	github.com/hertz-contrib/sse v0.1.0
+	github.com/mitchellh/mapstructure v1.5.0
 	github.com/nacos-group/nacos-sdk-go/v2 v2.3.1
 	github.com/redis/go-redis/v9 v9.8.0
 	github.com/rs/zerolog v1.34.0

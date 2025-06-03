@@ -2,17 +2,19 @@ package xmysql
 
 import (
 	"fmt"
+	"github.com/l417325749/go-basic/xconf"
+	"github.com/mitchellh/mapstructure"
+	"sync"
 	"time"
 
-	"github.com/l417325749/go-basic/xconf"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 	"gorm.io/plugin/dbresolver"
 )
 
-// DBConfig 数据库配置结构
-type DBConfig struct {
+// dBConfig 数据库配置结构
+type dBConfig struct {
 	Master          string        `mapstructure:"master"`
 	Slaves          []string      `mapstructure:"slaves"`
 	MaxIdleConns    int           `mapstructure:"maxIdleConns"`
@@ -24,10 +26,11 @@ type DBConfig struct {
 var (
 	// instances 存储所有数据库实例的映射
 	instances = make(map[string]*gorm.DB)
+	once      sync.Once
 )
 
 // initDB 初始化单个数据库实例
-func initDB(group string, config DBConfig) error {
+func initDB(group string, config dBConfig) error {
 	if config.Master == "" {
 		return fmt.Errorf("master configuration is required for group %s", group)
 	}
@@ -90,55 +93,20 @@ func initDB(group string, config DBConfig) error {
 	return nil
 }
 
-func init() {
-	// 获取MySQL配置
-	cf := xconf.GetViper().Get("mysql")
-	mysqlConfigs, ok := cf.(map[string]any)
-	if !ok {
-		fmt.Println("警告: mysql配置项不是有效的map结构")
-		return
-	}
+func Init() {
+	once.Do(func() {
+		// 获取MySQL配置
+		var dBConfigs map[string]dBConfig
+		_ = mapstructure.Decode(xconf.Get("mysql"), &dBConfigs)
 
-	// 初始化每个数据库组
-	for group, mysqlConf := range mysqlConfigs {
-		mysqlMap, ok := mysqlConf.(map[string]any)
-		if !ok {
-			fmt.Printf("警告: 数据库组 %s 的配置格式无效\n", group)
-			continue
-		}
-
-		config := DBConfig{
-			Master: mysqlMap["master"].(string),
-		}
-
-		// 解析从库配置
-		if slaves, ok := mysqlMap["slaves"].([]any); ok {
-			for _, s := range slaves {
-				if slaveStr, ok := s.(string); ok {
-					config.Slaves = append(config.Slaves, slaveStr)
-				}
+		// 初始化每个数据库组
+		for group, mysqlConf := range dBConfigs {
+			// 初始化数据库实例
+			if err := initDB(group, mysqlConf); err != nil {
+				fmt.Printf("初始化数据库组 %s 失败: %v\n", group, err)
 			}
 		}
-
-		// 解析连接池配置
-		if maxIdleConns, ok := mysqlMap["maxIdleConns"].(int); ok {
-			config.MaxIdleConns = maxIdleConns
-		}
-		if maxOpenConns, ok := mysqlMap["maxOpenConns"].(int); ok {
-			config.MaxOpenConns = maxOpenConns
-		}
-		if connMaxIdleTime, ok := mysqlMap["connMaxIdleTime"].(time.Duration); ok {
-			config.ConnMaxIdleTime = connMaxIdleTime
-		}
-		if connMaxLifetime, ok := mysqlMap["connMaxLifetime"].(time.Duration); ok {
-			config.ConnMaxLifetime = connMaxLifetime
-		}
-
-		// 初始化数据库实例
-		if err := initDB(group, config); err != nil {
-			fmt.Printf("初始化数据库组 %s 失败: %v\n", group, err)
-		}
-	}
+	})
 }
 
 // GetDefaultInstance 获取默认数据库实例

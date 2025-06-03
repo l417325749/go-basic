@@ -13,67 +13,86 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type Config struct {
-	viper *viper.Viper  // 底层viper实例
-	lock  *sync.RWMutex // 并发控制锁
-}
-
 var (
-	instance *Config // 单例实例
+	_viper    *viper.Viper // 单例实例
+	once      sync.Once
+	syncMap   sync.Map
+	nacosConf *nacosConfig
 )
 
-func init() {
-	instance = &Config{
-		viper: viper.New(),
-		lock:  &sync.RWMutex{},
-	}
-
-	// 初始化文件配置
-	instance.initFileConfig()
-
-	// 初始化Nacos配置
-	_, err := instance.initNacosConfig()
-	if err != nil {
-		fmt.Println(err.Error())
-	}
+type nacosConfig struct {
+	Host        string `mapstructure:"host"`
+	GRPCPort    uint64 `mapstructure:"grpc_port"`
+	NamespaceID string `mapstructure:"namespace_id"`
+	LogDir      string `mapstructure:"log_dir"`
+	CacheDir    string `mapstructure:"cache_dir"`
+	LogLevel    string `mapstructure:"log_level"`
+	Configs     []struct {
+		DataKey string `mapstructure:"data_key"`
+		DataID  string `mapstructure:"data_id"`
+		Group   string `mapstructure:"group"`
+	} `mapstructure:"configs"`
 }
 
-func GetViper() *viper.Viper {
-	return instance.viper
+func Get(key string) any {
+	value, _ := syncMap.Load(key)
+	return value
+}
+
+func Init() {
+	once.Do(func() {
+		_viper = viper.New()
+
+		// 初始化文件配置
+		initFileConfig()
+
+		// 初始化Nacos配置
+		_, err := initNacosConfig()
+		if err != nil {
+			fmt.Println(err.Error())
+		}
+	})
 }
 
 // initFileConfig 初始化文件配置
-func (c *Config) initFileConfig() {
-	c.viper.AddConfigPath("xconf")  // 配置文件所在路径
-	c.viper.SetConfigName("config") // 配置文件名
-	c.viper.SetConfigType("yaml")   // 配置文件类型
+func initFileConfig() {
+	_viper.AddConfigPath("xconf") // 配置文件所在路径
+	//_viper.AddConfigPath("conf")   // 配置文件所在路径
+	_viper.SetConfigName("config") // 配置文件名
+	_viper.SetConfigType("yaml")   // 配置文件类型
 
-	if err := c.viper.ReadInConfig(); err != nil {
+	if err := _viper.ReadInConfig(); err != nil {
 		var configFileNotFoundError viper.ConfigFileNotFoundError
 		if errors.As(err, &configFileNotFoundError) {
 			panic("未找到配置文件")
 		}
 	}
 
-	c.viper.WatchConfig()
+	//_viper.WatchConfig()
+
+	for k, v := range _viper.AllSettings() {
+		syncMap.Store(k, v)
+	}
 }
 
 // initNacosConfig 初始化 Nacos 配置
-func (c *Config) initNacosConfig() (config_client.IConfigClient, error) {
+func initNacosConfig() (config_client.IConfigClient, error) {
+	_ = _viper.Sub("nacos").Unmarshal(&nacosConf)
+
 	// 配置 Nacos 客户端
 	serverConfigs := []constant.ServerConfig{
 		{
-			IpAddr:   c.viper.GetString("nacos.host"),
-			GrpcPort: c.viper.GetUint64("nacos.grpc_port"),
+			IpAddr:   nacosConf.Host,
+			GrpcPort: nacosConf.GRPCPort,
 		},
 	}
 	clientConfig := constant.ClientConfig{
-		NamespaceId:         c.viper.GetString("nacos.namespace_id"),
+		NamespaceId:         nacosConf.NamespaceID,
 		TimeoutMs:           5000,
 		NotLoadCacheAtStart: true,
-		LogDir:              "./nacos/log",
-		CacheDir:            "./nacos/cache",
-		LogLevel:            "debug",
+		LogDir:              nacosConf.LogDir,
+		CacheDir:            nacosConf.CacheDir,
+		LogLevel:            nacosConf.LogLevel,
 	}
 
 	// 创建 Nacos 配置客户端
@@ -89,52 +108,35 @@ func (c *Config) initNacosConfig() (config_client.IConfigClient, error) {
 
 	// 将 Nacos 配置加载到 Viper
 	// 遍历配置项，获取并监听每个配置
-	for _, config := range c.viper.Get("nacos.configs").([]any) {
-		// 从 Nacos 获取配置
-		configMap, ok := config.(map[string]any)
-		if !ok {
-			fmt.Println("configs 配置项不是有效的 map")
-			continue
-		}
-
-		dataKey, _ := configMap["data_key"].(string)
-		dataID, _ := configMap["data_id"].(string)
-		group, _ := configMap["group"].(string)
-
+	for _, c := range nacosConf.Configs {
 		content, err := client.GetConfig(vo.ConfigParam{
-			DataId: dataID,
-			Group:  group,
+			DataId: c.DataID,
+			Group:  c.Group,
 		})
 		if err != nil {
 			return nil, err
 		}
 
 		// 将 Nacos 配置加载到 Viper
-		var cMap map[string]interface{}
+		var cMap map[string]any
 		if err = yaml.Unmarshal([]byte(content), &cMap); err != nil {
 			panic(fmt.Sprintf("将 YAML 字符串转换为 map 失败: %v\n", err))
 		}
 
-		if err = c.viper.MergeConfigMap(map[string]interface{}{
-			dataKey: cMap,
-		}); err != nil {
-			return nil, err
-		}
+		syncMap.Store(c.DataKey, cMap)
 
 		// 监听 Nacos 配置变更
 		if err = client.ListenConfig(vo.ConfigParam{
-			DataId: dataID,
-			Group:  group,
+			DataId: c.DataID,
+			Group:  c.Group,
 			OnChange: func(namespace, group, dataId, data string) {
-				c.lock.Lock()
-				defer c.lock.Unlock()
 				//fmt.Printf("Nacos 配置变更: namespace=%s, group=%s, dataId=%s, data=%s\n", namespace, group, dataId, data)
-				// 重新加载配置
-				if err := c.viper.MergeConfigMap(map[string]interface{}{
-					dataKey: data,
-				}); err != nil {
-					fmt.Printf("合并 Nacos 配置变更出错: %v\n", err)
+
+				if err = yaml.Unmarshal([]byte(data), &cMap); err != nil {
+					panic(fmt.Sprintf("将 YAML 字符串转换为 map 失败: %v\n", err))
 				}
+
+				syncMap.Store(c.DataKey, cMap)
 			},
 		}); err != nil {
 			return nil, err
