@@ -1,17 +1,17 @@
 # App配置
-app:
+kitex:
   name: "demo"
   port: 8081
-  env: "dev"
+  env: "local"
 
 # Nacos配置
 nacos:
   host: localhost
   grpc_port: 19848 # grpc端口号, 默认9848
   namespace_id: 6dab0ba2-9f45-4381-949b-57defd0e12e6 # 命名空间
-  log_dir: "./runtime/nacos/log"
-  cache_dir: "./runtime/nacos/cache"
-  log_level: "debug"
+  log_dir: ./runtime/nacos/log
+  cache_dir: ./runtime/nacos/cache
+  log_level: info
   configs:
     - data_key: feishu # 读取配置时使用的key
       data_id: ai_public_feishu # Nacos - Data Id
@@ -34,7 +34,7 @@ logger:
   # 输出文件日志目录,默认项目目录的runtime/logs
   log_file_path: "runtime/logs"
   # 输出文件日志文件,默认/app.log
-  log_file_name: "/app.log"
+  log_file_name: "app.log"
   # 是否日志写入redis
   log_redis_enabled: false
   # 输出redis key

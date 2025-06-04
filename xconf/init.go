@@ -14,10 +14,10 @@ import (
 )
 
 var (
-	_viper    *viper.Viper // 单例实例
-	once      sync.Once
-	syncMap   sync.Map
-	nacosConf *nacosConfig
+	viperInstance *viper.Viper // 单例实例
+	once          sync.Once
+	syncMap       sync.Map
+	nacosConf     *nacosConfig
 )
 
 type nacosConfig struct {
@@ -41,7 +41,7 @@ func Get(key string) any {
 
 func Init() {
 	once.Do(func() {
-		_viper = viper.New()
+		viperInstance = viper.New()
 
 		// 初始化文件配置
 		initFileConfig()
@@ -56,28 +56,26 @@ func Init() {
 
 // initFileConfig 初始化文件配置
 func initFileConfig() {
-	_viper.AddConfigPath("xconf") // 配置文件所在路径
-	//_viper.AddConfigPath("conf")   // 配置文件所在路径
-	_viper.SetConfigName("config") // 配置文件名
-	_viper.SetConfigType("yaml")   // 配置文件类型
+	viperInstance.AddConfigPath("xconf") // 配置文件所在路径
+	//viperInstance.AddConfigPath("conf")   // 配置文件所在路径
+	viperInstance.SetConfigName("config") // 配置文件名
+	viperInstance.SetConfigType("yaml")   // 配置文件类型
 
-	if err := _viper.ReadInConfig(); err != nil {
+	if err := viperInstance.ReadInConfig(); err != nil {
 		var configFileNotFoundError viper.ConfigFileNotFoundError
 		if errors.As(err, &configFileNotFoundError) {
 			panic("未找到配置文件")
 		}
 	}
 
-	//_viper.WatchConfig()
-
-	for k, v := range _viper.AllSettings() {
+	for k, v := range viperInstance.AllSettings() {
 		syncMap.Store(k, v)
 	}
 }
 
 // initNacosConfig 初始化 Nacos 配置
 func initNacosConfig() (config_client.IConfigClient, error) {
-	_ = _viper.Sub("nacos").Unmarshal(&nacosConf)
+	_ = viperInstance.Sub("nacos").Unmarshal(&nacosConf)
 
 	// 配置 Nacos 客户端
 	serverConfigs := []constant.ServerConfig{
@@ -126,7 +124,7 @@ func initNacosConfig() (config_client.IConfigClient, error) {
 		syncMap.Store(c.DataKey, cMap)
 
 		// 监听 Nacos 配置变更
-		if err = client.ListenConfig(vo.ConfigParam{
+		_ = client.ListenConfig(vo.ConfigParam{
 			DataId: c.DataID,
 			Group:  c.Group,
 			OnChange: func(namespace, group, dataId, data string) {
@@ -138,9 +136,7 @@ func initNacosConfig() (config_client.IConfigClient, error) {
 
 				syncMap.Store(c.DataKey, cMap)
 			},
-		}); err != nil {
-			return nil, err
-		}
+		})
 	}
 
 	return client, nil

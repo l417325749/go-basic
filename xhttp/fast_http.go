@@ -110,7 +110,7 @@ type RequestBuilder struct {
 	timeout     time.Duration
 }
 
-// NewRequestBuilder 初始化请求构建器
+// NewRequest 初始化请求构建器
 func (c *fastHttpClient) NewRequest(ctx context.Context) *RequestBuilder {
 	return &RequestBuilder{
 		ctx:         ctx,

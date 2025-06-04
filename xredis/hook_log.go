@@ -22,7 +22,7 @@ func (HookLog) DialHook(next redis.DialHook) redis.DialHook {
 func (HookLog) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		startTime := time.Now()
-		next(ctx, cmd)
+		_ = next(ctx, cmd)
 		xlog.Info().
 			Ctx(ctx).
 			Str(xtrace.RequestStartTime, carbon.CreateFromStdTime(startTime).ToDateTimeMicroString()).
