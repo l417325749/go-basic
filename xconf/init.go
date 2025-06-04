@@ -56,9 +56,9 @@ func Init() {
 
 // initFileConfig 初始化文件配置
 func initFileConfig() {
-	viperInstance.AddConfigPath("conf")   // 配置文件所在路径
-	viperInstance.SetConfigName("config") // 配置文件名
-	viperInstance.SetConfigType("yaml")   // 配置文件类型
+	viperInstance.AddConfigPath("conf") // 配置文件所在路径
+	viperInstance.SetConfigName("conf") // 配置文件名
+	viperInstance.SetConfigType("yaml") // 配置文件类型
 
 	if err := viperInstance.ReadInConfig(); err != nil {
 		var configFileNotFoundError viper.ConfigFileNotFoundError
