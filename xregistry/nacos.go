@@ -24,7 +24,7 @@ type nacosConfig struct {
 	LogLevel    string `mapstructure:"log_level"`
 }
 
-func getNacosIClient() naming_client.INamingClient {
+func GetNacosIClient() naming_client.INamingClient {
 	once.Do(func() {
 		nacosMap := xconf.Get("nacos")
 		if nacosMap == nil {
