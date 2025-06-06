@@ -18,6 +18,7 @@ var (
 type nacosConfig struct {
 	Host        string `mapstructure:"host"`
 	HttpPort    uint64 `mapstructure:"http_port"`
+	GRPCPort    uint64 `mapstructure:"grpc_port"`
 	NamespaceID string `mapstructure:"namespace_id"`
 	LogDir      string `mapstructure:"log_dir"`
 	CacheDir    string `mapstructure:"cache_dir"`
@@ -35,7 +36,7 @@ func GetNacosIClient() naming_client.INamingClient {
 		_ = mapstructure.Decode(nacosMap, &nacosConf)
 
 		sc := []constant.ServerConfig{
-			*constant.NewServerConfig(nacosConf.Host, nacosConf.HttpPort),
+			*constant.NewServerConfig(nacosConf.Host, nacosConf.HttpPort, constant.WithGrpcPort(nacosConf.GRPCPort)),
 		}
 
 		cc := constant.ClientConfig{
