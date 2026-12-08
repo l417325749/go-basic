@@ -1,6 +1,7 @@
 package xalarm
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/l417325749/go-basic/xhttp"
+	"github.com/l417325749/go-basic/xlog"
 	"github.com/l417325749/go-basic/xtrace"
 )
 
@@ -36,28 +38,38 @@ func (d *dingBuilder) SendDo() {
 	if traceId == "" {
 		traceId = xtrace.NewTraceId()
 	}
-	hostName := xtrace.GetHostName()
-	localIp := xtrace.GetHostIP()
-	currentTime := time.Now().Format("2006-01-02 15:04:05")
-
 	payload := map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]any{
 			"title": d.title,
 			"text": fmt.Sprintf(
 				"# <font color=\"#%s\">%s</font>\n---\n- localIp: %s\n- hostName: %s\n- traceId: %s\n- time: %s\n---\n%s",
-				d.template,
+				dingColor(d.template),
 				d.title,
-				localIp,
-				hostName,
+				xtrace.GetHostIP(),
+				xtrace.GetHostName(),
 				traceId,
-				currentTime,
+				time.Now().Format("2006-01-02 15:04:05"),
 				strings.Join(d.warnItems, "\n---"),
 			),
 		},
 	}
 
-	go d.sendRequest(d.conf.Token, sign, payload)
+	ctx := context.WithoutCancel(d.ctx)
+	go d.sendRequest(ctx, d.conf.Token, sign, payload)
+}
+
+func dingColor(template string) string {
+	switch strings.ToLower(template) {
+	case "red":
+		return "FF0000"
+	case "orange":
+		return "FF8C00"
+	case "green":
+		return "00C853"
+	default:
+		return strings.TrimPrefix(template, "#")
+	}
 }
 
 func (d *dingBuilder) generateSign(secret string) string {
@@ -66,12 +78,14 @@ func (d *dingBuilder) generateSign(secret string) string {
 	if _, err := h.Write([]byte(signStr)); err != nil {
 		return ""
 	}
-	raw := h.Sum(nil)
-	base64Sign := base64.StdEncoding.EncodeToString(raw)
-	return url.QueryEscape(base64Sign)
+	return url.QueryEscape(base64.StdEncoding.EncodeToString(h.Sum(nil)))
 }
 
-func (d *dingBuilder) sendRequest(token, sign string, payload map[string]any) {
+func (d *dingBuilder) sendRequest(ctx context.Context, token, sign string, payload map[string]any) {
+	if xhttp.DefaultHertzClient == nil {
+		xlog.Error().Ctx(ctx).Msg("hertz client 未初始化，钉钉告警未发送")
+		return
+	}
 	req, res := protocol.AcquireRequest(), protocol.AcquireResponse()
 	defer func() {
 		protocol.ReleaseRequest(req)
@@ -83,20 +97,22 @@ func (d *dingBuilder) sendRequest(token, sign string, payload map[string]any) {
 		"timestamp":    {d.timestamp},
 		"sign":         {sign},
 	}
-
-	body, _ := sonic.Marshal(payload)
+	body, err := sonic.Marshal(payload)
+	if err != nil {
+		xlog.Error().Ctx(ctx).Err(err).Msg("钉钉告警序列化失败")
+		return
+	}
 
 	req.SetMethod(consts.MethodPost)
 	req.Header.SetContentTypeBytes([]byte("application/json"))
-	req.Header.Add("timestamp", d.timestamp)
-	req.Header.Add("sign", sign)
 	req.Header.SetUserAgentBytes(nil)
 	req.SetRequestURI("https://oapi.dingtalk.com/robot/send")
 	req.SetQueryString(params.Encode())
 	req.SetBody(body)
 
-	err := xhttp.DefaultHertzClient.DoTimeout(d.ctx, req, res, time.Second*3)
-	if err != nil {
-		fmt.Println(err)
+	if err = xhttp.DefaultHertzClient.DoTimeout(ctx, req, res, time.Second*3); err != nil {
+		xlog.Error().Ctx(ctx).Err(err).Msg("钉钉告警发送失败")
+		return
 	}
+	checkBotResponse(ctx, res.StatusCode(), res.Body())
 }

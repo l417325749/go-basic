@@ -7,17 +7,17 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/l417325749/go-basic/xconf"
+	"github.com/l417325749/go-basic/xlog"
+	"github.com/mitchellh/mapstructure"
 )
 
-// config 单个配置
 type config struct {
-	Enabled bool   `json:"enabled"`
-	Token   string `json:"token"`
-	Type    string `json:"type"`
-	Secret  string `json:"secret"`
+	Enabled bool   `mapstructure:"enabled" json:"enabled"`
+	Token   string `mapstructure:"token" json:"token"`
+	Type    string `mapstructure:"type" json:"type"`
+	Secret  string `mapstructure:"secret" json:"secret"`
 }
 
-// baseBuilder 基类
 type baseBuilder struct {
 	ctx               context.Context
 	group             string
@@ -28,81 +28,127 @@ type baseBuilder struct {
 	conf              config
 }
 
-func New() *baseBuilder {
+func New(ctx context.Context) *baseBuilder {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &baseBuilder{
-		ctx:      context.TODO(), // 默认context
-		group:    "default",      // 默认组
-		template: "red",          // 默认红色模板
+		ctx:      ctx,
+		group:    "default",
+		template: "red",
 	}
 }
 
-// SetTitle 设置标题
 func (b *baseBuilder) SetTitle(title string) *baseBuilder {
 	b.title = title
 	return b
 }
 
-// AppendItem 预警内容
 func (b *baseBuilder) AppendItem(message map[string]any, title string) *baseBuilder {
-	b.warnItemsOriginal = append(b.warnItemsOriginal, title, message) // 原始格式
-	b.warnItems = append(b.warnItems, combiningItem(message, title))  // 转换为markdown格式
+	b.warnItemsOriginal = append(b.warnItemsOriginal, title, message)
+	b.warnItems = append(b.warnItems, combiningItem(message, title))
 	return b
 }
 
 func (b *baseBuilder) logDebug() {
-	fmt.Println("----------------------alarmMarkdown start---------------------")
-	fmt.Println("Title:", b.title)
-	fmt.Println("Warn Items:", b.warnItems)
-	fmt.Println("----------------------alarmMarkdown end-----------------------")
+	xlog.Debug().Ctx(b.ctx).
+		Str("title", b.title).
+		Strs("warnItems", b.warnItems).
+		Msg("alarm_skipped")
 }
 
 func (b *baseBuilder) Send() {
-	alarmGroup := xconf.Get("alarm").(map[string]config)
-	alarmConf, exist := alarmGroup[b.group]
-	// 检查子配置是否存在（避免 nil Viper 实例）
-	if !exist || alarmConf.Enabled {
+	cfg, ok, err := resolveAlarm(xconf.Get("alarm"), b.group)
+	if err != nil {
+		xlog.Error().Ctx(b.ctx).Err(err).Str("group", b.group).Msg("告警配置解析失败")
+		return
+	}
+	if !ok {
 		b.logDebug()
 		return
 	}
-
-	b.conf = alarmConf
-
-	if factory, ok := notifierFactories[b.conf.Type]; ok {
-		factory(b).SendDo()
+	b.conf = cfg
+	factory, found := notifierFactories[b.conf.Type]
+	if !found {
+		xlog.Error().Ctx(b.ctx).Str("type", b.conf.Type).Msg("未知告警类型")
+		return
 	}
+	factory(b).SendDo()
 }
 
-// SetCtx 设置context
+func resolveAlarm(raw any, group string) (config, bool, error) {
+	if raw == nil {
+		return config{}, false, nil
+	}
+	var alarmGroup map[string]config
+	if err := mapstructure.Decode(raw, &alarmGroup); err != nil {
+		return config{}, false, err
+	}
+	alarmConf, exist := alarmGroup[group]
+	if !exist || !alarmConf.Enabled {
+		return alarmConf, false, nil
+	}
+	return alarmConf, true, nil
+}
+
 func (b *baseBuilder) SetCtx(ctx context.Context) *baseBuilder {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b.ctx = ctx
 	return b
 }
 
-// SetGroup 设置组名
 func (b *baseBuilder) SetGroup(group string) *baseBuilder {
 	b.group = group
 	return b
 }
 
-// SetTemplateRed 标题红色
 func (b *baseBuilder) SetTemplateRed() *baseBuilder {
 	b.template = "red"
 	return b
 }
 
-// SetTemplateOrange 标题橙色
 func (b *baseBuilder) SetTemplateOrange() *baseBuilder {
 	b.template = "orange"
 	return b
 }
 
-// SetTemplateGreen 标题绿色
 func (b *baseBuilder) SetTemplateGreen() *baseBuilder {
 	b.template = "green"
 	return b
 }
 
-// combiningItem 函数用于将消息数组组合成格式化的字符串
+type botResp struct {
+	ErrCode int    `json:"errcode"`
+	ErrMsg  string `json:"errmsg"`
+	Code    int    `json:"code"`
+	Msg     string `json:"msg"`
+}
+
+func checkBotResponse(ctx context.Context, status int, body []byte) {
+	if status < 200 || status >= 300 {
+		xlog.Error().Ctx(ctx).Int("status", status).Str("body", string(body)).Msg("告警发送失败")
+		return
+	}
+	var br botResp
+	if len(body) == 0 {
+		return
+	}
+	if err := sonic.Unmarshal(body, &br); err != nil {
+		xlog.Error().Ctx(ctx).Err(err).Str("body", string(body)).Msg("告警响应解析失败")
+		return
+	}
+	if br.ErrCode != 0 || br.Code != 0 {
+		xlog.Error().Ctx(ctx).
+			Int("errcode", br.ErrCode).
+			Str("errmsg", br.ErrMsg).
+			Int("code", br.Code).
+			Str("msg", br.Msg).
+			Msg("告警发送失败")
+	}
+}
+
 func combiningItem(message map[string]any, title string) string {
 	var builder strings.Builder
 	if title != "" {
@@ -111,15 +157,15 @@ func combiningItem(message map[string]any, title string) string {
 	}
 	for k1, m1 := range message {
 		var m1Str string
-		var err error
 		switch v := m1.(type) {
 		case []any, map[string]any:
-			// 如果是数组或映射，将其转换为 JSON 字符串
-			if m1Str, err = sonic.MarshalString(v); err != nil {
+			encoded, err := sonic.MarshalString(v)
+			if err != nil {
 				m1Str = fmt.Sprintf("Error encoding JSON: %v", err)
+			} else {
+				m1Str = encoded
 			}
 		default:
-			// 其他类型直接转换为字符串
 			m1Str = fmt.Sprintf("%v", v)
 		}
 		builder.WriteString("\n- ")

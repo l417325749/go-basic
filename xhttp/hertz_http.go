@@ -2,7 +2,7 @@ package xhttp
 
 import (
 	"context"
-	"crypto/tls"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,89 +18,89 @@ import (
 var (
 	DefaultHertzClient    *client.Client
 	DefaultHertzSseClient *sse.Client
-	clientCfg             = &tls.Config{
-		InsecureSkipVerify: true,
-	}
-	once sync.Once
+	once                  sync.Once
+	initErr               error
 )
 
-func InitDefaultHertzClient() {
+func InitDefaultHertzClient() error {
 	once.Do(func() {
-		initDefaultHertzClient()
-		initDefaultHertzSseClient()
+		if err := initDefaultHertzClient(); err != nil {
+			initErr = err
+			return
+		}
+		initErr = initDefaultHertzSseClient()
 	})
+	return initErr
 }
 
-// https://github.com/cloudwego/hertz-examples/blob/main/client/send_request/main.go
-func initDefaultHertzClient() {
+func initDefaultHertzClient() error {
 	var err error
 	DefaultHertzClient, err = client.NewClient(
-		client.WithTLSConfig(clientCfg),
 		client.WithDialer(standard.NewDialer()),
 		client.WithNoDefaultUserAgentHeader(true),
-		client.WithMaxConnWaitTimeout(time.Second*10), // sets maximum duration for waiting for a free connection.
-		client.WithMaxConnsPerHost(500),               // sets maximum number of connections per host which may be established.
-		client.WithMaxIdleConnDuration(time.Minute),   // idle keep-alive connections are closed after this duration.
-		client.WithMaxConnDuration(time.Minute),       // keep-alive connections are closed after this duration.
+		client.WithMaxConnWaitTimeout(time.Second*10),
+		client.WithMaxConnsPerHost(500),
+		client.WithMaxIdleConnDuration(time.Minute),
+		client.WithMaxConnDuration(time.Minute),
 		client.WithDialTimeout(time.Second*3),
-		//client.WithClientReadTimeout(time.Minute),
-		//client.WithWriteTimeout(time.Minute),
-		//client.WithRetryConfig(
-		//	retry.WithInitDelay(time.Microsecond*200),
-		//	retry.WithMaxDelay(time.Second*3),
-		//	retry.WithMaxAttemptTimes(3),
-		//	retry.WithMaxJitter(time.Second*5),
-		//	retry.WithDelayPolicy()
-		//),
+		client.WithClientReadTimeout(time.Second*30),
+		client.WithWriteTimeout(time.Second*30),
 	)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
 	DefaultHertzClient.Use(func(next client.Endpoint) client.Endpoint {
 		return func(ctx context.Context, req *protocol.Request, resp *protocol.Response) (err error) {
 			startTime := time.Now()
 			err = next(ctx, req, resp)
-
+			event := xlog.Debug()
+			msg := "http_request_ok"
 			if err != nil {
-				xlog.Error().Ctx(ctx).
-					Err(err).
-					Str(xtrace.RequestStartTime, carbon.CreateFromStdTime(startTime).ToDateTimeMicroString()).
-					Float64(xtrace.SingleUseTime, xtrace.CostTime(startTime)).
-					Bytes("requestURL", req.URI().FullURI()).
-					Bytes("requestHost", req.Host()).
-					Bytes("headers", req.Header.Header()).
-					Bytes("reqBody", req.Body()).
-					Bytes("respBody", resp.Body()).
-					Int("statusCode", resp.StatusCode()).
-					Msg("http_request_fail")
-				return
+				event = xlog.Error().Err(err)
+				msg = "http_request_fail"
 			}
-
-			xlog.Debug().Ctx(ctx).
+			event.Ctx(ctx).
 				Str(xtrace.RequestStartTime, carbon.CreateFromStdTime(startTime).ToDateTimeMicroString()).
 				Float64(xtrace.SingleUseTime, xtrace.CostTime(startTime)).
-				Bytes("requestURL", req.URI().FullURI()).
-				Bytes("requestHost", req.Host()).
-				Bytes("headers", req.Header.Header()).
-				Bytes("reqBody", req.Body()).
-				Bytes("respBody", resp.Body()).
+				Str("requestURL", redactURL(string(req.URI().FullURI()))).
+				Str("requestHost", string(req.Host())).
+				Str("headers", redactHertzHeaders(&req.Header)).
+				Str("reqBody", truncateBytes(req.Body())).
+				Str("respBody", truncateBytes(resp.Body())).
 				Int("statusCode", resp.StatusCode()).
-				Msg("http_request_ok")
-			return
+				Msg(msg)
+			return err
 		}
 	})
+	return nil
 }
 
-// https://github.com/hertz-contrib/sse/blob/main/README_CN.md
-func initDefaultHertzSseClient() {
-	var err error
-	hertzCli, err := client.NewClient(client.WithDialer(standard.NewDialer()))
+func initDefaultHertzSseClient() error {
+	hertzCli, err := client.NewClient(
+		client.WithDialer(standard.NewDialer()),
+		client.WithDialTimeout(time.Second*3),
+		client.WithClientReadTimeout(time.Minute),
+		client.WithWriteTimeout(time.Second*30),
+	)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	DefaultHertzSseClient, err = sse.NewClientWithOptions(sse.WithHertzClient(hertzCli))
-	if err != nil {
-		panic(err)
-	}
+	return err
+}
+
+func redactHertzHeaders(h *protocol.RequestHeader) string {
+	var b strings.Builder
+	h.VisitAll(func(key, value []byte) {
+		v := string(value)
+		if isSensitiveHeader(string(key)) {
+			v = "***"
+		}
+		b.Write(key)
+		b.WriteString(": ")
+		b.WriteString(v)
+		b.WriteByte('\n')
+	})
+	return b.String()
 }

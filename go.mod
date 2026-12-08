@@ -6,13 +6,13 @@ require (
 	github.com/bytedance/sonic v1.13.2
 	github.com/cloudwego/hertz v0.10.0
 	github.com/dromara/carbon/v2 v2.6.6
+	github.com/google/uuid v1.6.0
 	github.com/hertz-contrib/logger/zerolog v1.0.0
 	github.com/hertz-contrib/sse v0.1.0
 	github.com/mitchellh/mapstructure v1.5.0
 	github.com/nacos-group/nacos-sdk-go/v2 v2.3.1
 	github.com/redis/go-redis/v9 v9.8.0
 	github.com/rs/zerolog v1.34.0
-	github.com/satori/go.uuid v1.2.0
 	github.com/spf13/cast v1.8.0
 	github.com/spf13/viper v1.20.1
 	github.com/valyala/fasthttp v1.62.0

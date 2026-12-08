@@ -1,19 +1,22 @@
 package xmysql
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
-	"github.com/l417325749/go-basic/xconf"
-	"github.com/mitchellh/mapstructure"
 	"sync"
 	"time"
 
+	"github.com/l417325749/go-basic/xconf"
+	"github.com/mitchellh/mapstructure"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
+	gormlogger "gorm.io/gorm/logger"
 	"gorm.io/plugin/dbresolver"
 )
 
-// dBConfig 数据库配置结构
+// dBConfig 数据库配置。
+// ConnMaxIdleTime、ConnMaxLifetime、SlowThreshold 使用 time.Duration，配置里写 10m、1h 这种字符串。
 type dBConfig struct {
 	Master          string        `mapstructure:"master"`
 	Slaves          []string      `mapstructure:"slaves"`
@@ -21,61 +24,70 @@ type dBConfig struct {
 	MaxOpenConns    int           `mapstructure:"maxOpenConns"`
 	ConnMaxIdleTime time.Duration `mapstructure:"connMaxIdleTime"`
 	ConnMaxLifetime time.Duration `mapstructure:"connMaxLifetime"`
+	SlowThreshold   time.Duration `mapstructure:"slowThreshold"`
 }
 
+const defaultSlowThreshold = 200 * time.Millisecond
+
 var (
-	// instances 存储所有数据库实例的映射
 	instances = make(map[string]*gorm.DB)
+	mu        sync.RWMutex
 	once      sync.Once
+	initErr   error
 )
 
-// initDB 初始化单个数据库实例
-func initDB(group string, config dBConfig) error {
+func initDB(group string, config dBConfig) (*gorm.DB, error) {
 	if config.Master == "" {
-		return fmt.Errorf("master configuration is required for group %s", group)
+		return nil, fmt.Errorf("master configuration is required for group %s", group)
+	}
+	slow := config.SlowThreshold
+	if slow <= 0 {
+		slow = defaultSlowThreshold
 	}
 
 	db, err := gorm.Open(mysql.Open(config.Master), &gorm.Config{
 		SkipDefaultTransaction: true,
 		PrepareStmt:            true,
 		Logger: &DbLog{
-			LogLevel: logger.Info,
+			LogLevel:      gormlogger.Info,
+			SlowThreshold: slow,
 		},
 	})
-
 	if err != nil {
-		return fmt.Errorf("failed to connect to database for group %s: %v", group, err)
+		return nil, fmt.Errorf("failed to connect to database for group %s: %w", group, err)
 	}
 
-	// 配置从库
 	if len(config.Slaves) > 0 {
 		replicas := make([]gorm.Dialector, 0, len(config.Slaves))
 		for _, slave := range config.Slaves {
 			replicas = append(replicas, mysql.Open(slave))
 		}
-
-		err = db.Use(
-			dbresolver.Register(dbresolver.Config{
-				Sources: []gorm.Dialector{mysql.New(mysql.Config{
-					DSN: config.Master,
-				})},
-				Replicas:          replicas,
-				Policy:            dbresolver.RandomPolicy{},
-				TraceResolverMode: true,
-			}),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to configure slaves for group %s: %v", group, err)
+		resolver := dbresolver.Register(dbresolver.Config{
+			Sources: []gorm.Dialector{mysql.New(mysql.Config{
+				DSN: config.Master,
+			})},
+			Replicas:          replicas,
+			Policy:            dbresolver.RandomPolicy{},
+			TraceResolverMode: true,
+		})
+		applyResolverPool(resolver, config)
+		if err = db.Use(resolver); err != nil {
+			if sqlDB, dbErr := db.DB(); dbErr == nil {
+				_ = sqlDB.Close()
+			}
+			return nil, fmt.Errorf("failed to configure slaves for group %s: %w", group, err)
 		}
 	}
 
-	// 配置连接池
 	sqlDB, err := db.DB()
 	if err != nil {
-		return fmt.Errorf("failed to get underlying *sql.DB instance: %v", err)
+		return nil, fmt.Errorf("failed to get underlying *sql.DB instance: %w", err)
 	}
+	applySQLPool(sqlDB, config)
+	return db, nil
+}
 
-	// 设置连接池参数
+func applySQLPool(sqlDB *sql.DB, config dBConfig) {
 	if config.MaxIdleConns > 0 {
 		sqlDB.SetMaxIdleConns(config.MaxIdleConns)
 	}
@@ -83,39 +95,68 @@ func initDB(group string, config dBConfig) error {
 		sqlDB.SetMaxOpenConns(config.MaxOpenConns)
 	}
 	if config.ConnMaxIdleTime > 0 {
-		sqlDB.SetConnMaxIdleTime(time.Minute * config.ConnMaxIdleTime)
+		sqlDB.SetConnMaxIdleTime(config.ConnMaxIdleTime)
 	}
 	if config.ConnMaxLifetime > 0 {
-		sqlDB.SetConnMaxLifetime(time.Hour * config.ConnMaxLifetime)
+		sqlDB.SetConnMaxLifetime(config.ConnMaxLifetime)
+	}
+}
+
+func applyResolverPool(resolver *dbresolver.DBResolver, config dBConfig) {
+	if config.MaxIdleConns > 0 {
+		resolver.SetMaxIdleConns(config.MaxIdleConns)
+	}
+	if config.MaxOpenConns > 0 {
+		resolver.SetMaxOpenConns(config.MaxOpenConns)
+	}
+	if config.ConnMaxIdleTime > 0 {
+		resolver.SetConnMaxIdleTime(config.ConnMaxIdleTime)
+	}
+	if config.ConnMaxLifetime > 0 {
+		resolver.SetConnMaxLifetime(config.ConnMaxLifetime)
+	}
+}
+
+func Init() error {
+	once.Do(func() {
+		initErr = setup()
+	})
+	return initErr
+}
+
+func setup() error {
+	raw := xconf.Get("mysql")
+	if raw == nil {
+		return nil
+	}
+	var dBConfigs map[string]dBConfig
+	if err := mapstructure.Decode(raw, &dBConfigs); err != nil {
+		return fmt.Errorf("解析 mysql 配置: %w", err)
 	}
 
-	instances[group] = db
-	return nil
-}
-
-func Init() {
-	once.Do(func() {
-		// 获取MySQL配置
-		var dBConfigs map[string]dBConfig
-		_ = mapstructure.Decode(xconf.Get("mysql"), &dBConfigs)
-
-		// 初始化每个数据库组
-		for group, mysqlConf := range dBConfigs {
-			// 初始化数据库实例
-			if err := initDB(group, mysqlConf); err != nil {
-				fmt.Printf("初始化数据库组 %s 失败: %v\n", group, err)
-			}
+	var errs []error
+	loaded := make(map[string]*gorm.DB, len(dBConfigs))
+	for group, mysqlConf := range dBConfigs {
+		db, err := initDB(group, mysqlConf)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("初始化数据库组 %s: %w", group, err))
+			continue
 		}
-	})
+		loaded[group] = db
+	}
+	mu.Lock()
+	instances = loaded
+	mu.Unlock()
+	return errors.Join(errs...)
 }
 
-// GetDefaultInstance 获取默认数据库实例
 func GetDefaultInstance() *gorm.DB {
 	return GetInstance("default")
 }
 
-// GetInstance 根据名称获取数据库实例
 func GetInstance(name string) *gorm.DB {
+	mu.RLock()
+	defer mu.RUnlock()
 	db, exists := instances[name]
 	if !exists {
 		panic(fmt.Sprintf("数据库实例 %s 不存在", name))
@@ -123,8 +164,9 @@ func GetInstance(name string) *gorm.DB {
 	return db
 }
 
-// HasInstance 检查是否存在指定名称的数据库实例
 func HasInstance(name string) bool {
+	mu.RLock()
+	defer mu.RUnlock()
 	_, exists := instances[name]
 	return exists
 }

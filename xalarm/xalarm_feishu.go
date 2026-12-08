@@ -1,10 +1,10 @@
 package xalarm
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +13,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/l417325749/go-basic/xhttp"
+	"github.com/l417325749/go-basic/xlog"
 	"github.com/l417325749/go-basic/xtrace"
 )
 
@@ -35,10 +36,6 @@ func (f *feishuBuilder) SendDo() {
 	if traceId == "" {
 		traceId = xtrace.NewTraceId()
 	}
-	hostName := xtrace.GetHostName()
-	localIp := xtrace.GetHostIP()
-	currentTime := time.Now().Format("2006-01-02 15:04:05")
-
 	payload := map[string]any{
 		"timestamp": f.timestamp,
 		"sign":      sign,
@@ -56,53 +53,60 @@ func (f *feishuBuilder) SendDo() {
 				"elements": []map[string]any{
 					{
 						"tag": "markdown",
-						"content": "- localIp: " + localIp + "\n" +
-							"- hostName: " + hostName + "\n" +
+						"content": "- localIp: " + xtrace.GetHostIP() + "\n" +
+							"- hostName: " + xtrace.GetHostName() + "\n" +
 							"- traceId: " + traceId + "\n" +
-							"- time: " + currentTime,
+							"- time: " + time.Now().Format("2006-01-02 15:04:05"),
 					},
 					{"tag": "hr"},
 					{
 						"tag":     "markdown",
-						"content": strings.Join(f.warnItems, "\n"), // 保持列表格式
+						"content": strings.Join(f.warnItems, "\n"),
 					},
 				},
 			},
 		},
 	}
 
-	go f.sendRequest(f.conf.Token, sign, payload)
+	ctx := context.WithoutCancel(f.ctx)
+	go f.sendRequest(ctx, f.conf.Token, payload)
 }
 
 func (f *feishuBuilder) generateSign(secret string) string {
 	stringToSign := f.timestamp + "\n" + secret
-	var data []byte
 	h := hmac.New(sha256.New, []byte(stringToSign))
-	if _, err := h.Write(data); err != nil {
+	if _, err := h.Write(nil); err != nil {
 		return ""
 	}
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
 
-func (f *feishuBuilder) sendRequest(token, sign string, payload map[string]any) {
+func (f *feishuBuilder) sendRequest(ctx context.Context, token string, payload map[string]any) {
+	if xhttp.DefaultHertzClient == nil {
+		xlog.Error().Ctx(ctx).Msg("hertz client 未初始化，飞书告警未发送")
+		return
+	}
 	req, res := protocol.AcquireRequest(), protocol.AcquireResponse()
 	defer func() {
 		protocol.ReleaseRequest(req)
 		protocol.ReleaseResponse(res)
 	}()
 
-	body, _ := sonic.Marshal(payload)
+	body, err := sonic.Marshal(payload)
+	if err != nil {
+		xlog.Error().Ctx(ctx).Err(err).Msg("飞书告警序列化失败")
+		return
+	}
 
-	req.SetMethod(consts.MethodPost)                           // set request method
-	req.Header.SetContentTypeBytes([]byte("application/json")) // set request header
-	req.Header.Add("timestamp", f.timestamp)                   // set request header
-	req.Header.Add("sign", sign)                               // set request header
+	req.SetMethod(consts.MethodPost)
+	req.Header.SetContentTypeBytes([]byte("application/json"))
 	req.Header.SetUserAgentBytes(nil)
-	req.SetRequestURI("https://open.feishu.cn/open-apis/bot/v2/hook/" + token) // set request url
+	req.SetRequestURI("https://open.feishu.cn/open-apis/bot/v2/hook/" + token)
 	req.SetBody(body)
 
-	err := xhttp.DefaultHertzClient.DoTimeout(f.ctx, req, res, time.Second*3)
-	if err != nil {
-		fmt.Println(err)
+	if err = xhttp.DefaultHertzClient.DoTimeout(ctx, req, res, time.Second*3); err != nil {
+		xlog.Error().Ctx(ctx).Err(err).Msg("飞书告警发送失败")
+		return
 	}
+	checkBotResponse(ctx, res.StatusCode(), res.Body())
 }

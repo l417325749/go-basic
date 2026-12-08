@@ -1,6 +1,7 @@
 package xhttp
 
 import (
+	"context"
 	"time"
 
 	"github.com/l417325749/go-basic/xlog"
@@ -9,9 +10,7 @@ import (
 	"resty.dev/v3"
 )
 
-var (
-	DefaultRestyClient *resty.Client
-)
+var DefaultRestyClient *resty.Client
 
 func init() {
 	initDefaultRestyClient()
@@ -20,32 +19,43 @@ func init() {
 func initDefaultRestyClient() {
 	DefaultRestyClient = resty.New().
 		SetTimeout(time.Second*10).
-		//SetRetryCount(1).
-		//SetAllowNonIdempotentRetry(true).
-		//SetRetryWaitTime(1 * time.Second).
-		//SetRetryMaxWaitTime(5 * time.Second). // 最大等待时间（指数退避）
-		//AddRetryConditions(func(r *resty.Response, err error) bool {
-		//	fmt.Println("⚠️ checking retry condition")
-		//	return false
-		//}).
 		SetHeader("User-Agent", "").
-		OnSuccess(func(rc *resty.Client, rr *resty.Response) {
-			rr.Result()
-			xlog.Debug().Ctx(rc.Context()).
+		OnSuccess(func(_ *resty.Client, rr *resty.Response) {
+			ctx := context.Background()
+			var requestURL string
+			var headers any
+			var reqBody any
+			if rr != nil && rr.Request != nil {
+				ctx = rr.Request.Context()
+				requestURL = redactURL(rr.Request.URL)
+				headers = redactHTTPHeader(rr.Request.Header)
+				reqBody = logValue(rr.Request.Body)
+			}
+			xlog.Debug().Ctx(ctx).
 				Float64(xtrace.SingleUseTime, cast.ToFloat64(rr.Duration().Milliseconds())/1000).
-				Str("requestURL", rr.Request.URL).
-				Any("headers", rr.Request.Header).
-				Any("reqBody", rr.Request.Body).
-				Str("respBody", rr.String()).
+				Str("requestURL", requestURL).
+				Any("headers", headers).
+				Any("reqBody", reqBody).
+				Str("respBody", truncateStr(rr.String(), maxLogBody)).
 				Int("statusCode", rr.StatusCode()).
 				Msg("http_request_ok")
 		}).
-		OnError(func(rc *resty.Request, err error) {
-			xlog.Error().Ctx(rc.Context()).
+		OnError(func(req *resty.Request, err error) {
+			ctx := context.Background()
+			var requestURL string
+			var headers any
+			var reqBody any
+			if req != nil {
+				ctx = req.Context()
+				requestURL = redactURL(req.URL)
+				headers = redactHTTPHeader(req.Header)
+				reqBody = logValue(req.Body)
+			}
+			xlog.Error().Ctx(ctx).
 				Err(err).
-				Str("requestURL", rc.URL).
-				Any("headers", rc.Header).
-				Any("reqBody", rc.Body).
+				Str("requestURL", requestURL).
+				Any("headers", headers).
+				Any("reqBody", reqBody).
 				Msg("http_request_fail")
 		})
 }

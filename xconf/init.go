@@ -1,8 +1,8 @@
 package xconf
 
 import (
-	"errors"
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
@@ -14,8 +14,9 @@ import (
 )
 
 var (
-	viperInstance *viper.Viper // 单例实例
+	viperInstance *viper.Viper
 	once          sync.Once
+	initErr       error
 	syncMap       sync.Map
 	nacosConf     *nacosConfig
 )
@@ -39,44 +40,52 @@ func Get(key string) any {
 	return value
 }
 
-func Init() {
+func Init() error {
 	once.Do(func() {
-		viperInstance = viper.New()
-
-		// 初始化文件配置
-		initFileConfig()
-
-		// 初始化Nacos配置
-		_, err := initNacosConfig()
-		if err != nil {
-			fmt.Println(err.Error())
-		}
+		initErr = setup()
 	})
+	return initErr
 }
 
-// initFileConfig 初始化文件配置
-func initFileConfig() {
-	viperInstance.AddConfigPath("conf") // 配置文件所在路径
-	viperInstance.SetConfigName("conf") // 配置文件名
-	viperInstance.SetConfigType("yaml") // 配置文件类型
+func setup() error {
+	viperInstance = viper.New()
+	if err := initFileConfig(); err != nil {
+		return err
+	}
+	if _, err := initNacosConfig(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func initFileConfig() error {
+	viperInstance.AddConfigPath("conf")
+	viperInstance.SetConfigName("conf")
+	viperInstance.SetConfigType("yaml")
 
 	if err := viperInstance.ReadInConfig(); err != nil {
-		var configFileNotFoundError viper.ConfigFileNotFoundError
-		if errors.As(err, &configFileNotFoundError) {
-			panic("未找到配置文件")
-		}
+		return fmt.Errorf("读取配置文件: %w", err)
 	}
-
 	for k, v := range viperInstance.AllSettings() {
 		syncMap.Store(k, v)
 	}
+	return nil
 }
 
-// initNacosConfig 初始化 Nacos 配置
 func initNacosConfig() (config_client.IConfigClient, error) {
-	_ = viperInstance.Sub("nacos").Unmarshal(&nacosConf)
+	sub := viperInstance.Sub("nacos")
+	if sub == nil {
+		return nil, nil
+	}
+	cfg := &nacosConfig{}
+	if err := sub.Unmarshal(cfg); err != nil {
+		return nil, fmt.Errorf("解析 nacos 配置: %w", err)
+	}
+	if cfg.Host == "" {
+		return nil, nil
+	}
+	nacosConf = cfg
 
-	// 配置 Nacos 客户端
 	serverConfigs := []constant.ServerConfig{
 		{
 			IpAddr:   nacosConf.Host,
@@ -91,52 +100,50 @@ func initNacosConfig() (config_client.IConfigClient, error) {
 		CacheDir:            nacosConf.CacheDir,
 		LogLevel:            nacosConf.LogLevel,
 	}
-
-	// 创建 Nacos 配置客户端
-	client, err := clients.NewConfigClient(
-		vo.NacosClientParam{
-			ClientConfig:  &clientConfig,
-			ServerConfigs: serverConfigs,
-		},
-	)
+	client, err := clients.NewConfigClient(vo.NacosClientParam{
+		ClientConfig:  &clientConfig,
+		ServerConfigs: serverConfigs,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	// 将 Nacos 配置加载到 Viper
-	// 遍历配置项，获取并监听每个配置
 	for _, c := range nacosConf.Configs {
+		dataKey, dataID, group := c.DataKey, c.DataID, c.Group
 		content, err := client.GetConfig(vo.ConfigParam{
-			DataId: c.DataID,
-			Group:  c.Group,
+			DataId: dataID,
+			Group:  group,
 		})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("拉取 nacos 配置 %s: %w", dataID, err)
 		}
-
-		// 将 Nacos 配置加载到 Viper
-		var cMap map[string]any
-		if err = yaml.Unmarshal([]byte(content), &cMap); err != nil {
-			panic(fmt.Sprintf("将 YAML 字符串转换为 map 失败: %v\n", err))
+		if err = storeYAML(dataKey, content); err != nil {
+			return nil, fmt.Errorf("解析 nacos 配置 %s: %w", dataID, err)
 		}
-
-		syncMap.Store(c.DataKey, cMap)
-
-		// 监听 Nacos 配置变更
-		_ = client.ListenConfig(vo.ConfigParam{
-			DataId: c.DataID,
-			Group:  c.Group,
-			OnChange: func(namespace, group, dataId, data string) {
-				//fmt.Printf("Nacos 配置变更: namespace=%s, group=%s, dataId=%s, data=%s\n", namespace, group, dataId, data)
-
-				if err = yaml.Unmarshal([]byte(data), &cMap); err != nil {
-					panic(fmt.Sprintf("将 YAML 字符串转换为 map 失败: %v\n", err))
+		if err = client.ListenConfig(vo.ConfigParam{
+			DataId: dataID,
+			Group:  group,
+			OnChange: func(_, _, dataId, data string) {
+				if err := storeYAML(dataKey, data); err != nil {
+					fmt.Fprintf(os.Stderr, "nacos 配置解析失败 dataId=%s: %v\n", dataId, err)
 				}
-
-				syncMap.Store(c.DataKey, cMap)
 			},
-		})
+		}); err != nil {
+			return nil, fmt.Errorf("监听 nacos 配置 %s: %w", dataID, err)
+		}
 	}
-
 	return client, nil
+}
+
+// storeYAML 每次解析到新 map 再替换，避免旧字段残留，也避免和读取方并发改同一张 map。
+func storeYAML(key, data string) error {
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(data), &parsed); err != nil {
+		return err
+	}
+	if parsed == nil {
+		parsed = map[string]any{}
+	}
+	syncMap.Store(key, parsed)
+	return nil
 }
