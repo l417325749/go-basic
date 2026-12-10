@@ -19,13 +19,14 @@ func TestDoCopiesResponseBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(fasthttp.StatusTeapot)
 		ctx.SetBodyString("hello-body")
 	}}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 
 	client := NewFastHttpBuilder().WithTimeout(time.Second).Build()
-	body, err := client.Get(context.Background()).URL("http://" + ln.Addr().String()).Do()
+	response, err := client.Get(context.Background()).URL("http://" + ln.Addr().String()).DoResponse()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,8 +35,8 @@ func TestDoCopiesResponseBody(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if string(body) != "hello-body" {
-		t.Fatalf("response body was overwritten: %q", body)
+	if response.StatusCode != fasthttp.StatusTeapot || string(response.Body) != "hello-body" {
+		t.Fatalf("unexpected response: %#v", response)
 	}
 }
 

@@ -11,7 +11,8 @@ import (
 
 func TestInfoUsesCurrentLogger(t *testing.T) {
 	var buf bytes.Buffer
-	logger = zerolog.New(&buf).Level(zerolog.InfoLevel)
+	t.Cleanup(func() { local.Store(nil) })
+	local.Store(&Output{Logger: zerolog.New(&buf).Level(zerolog.InfoLevel)})
 	Info().Msg("hello-from-current")
 	if !strings.Contains(buf.String(), "hello-from-current") {
 		t.Fatalf("日志被丢掉了: %q", buf.String())
@@ -20,7 +21,8 @@ func TestInfoUsesCurrentLogger(t *testing.T) {
 
 func TestTraceHookReadsContext(t *testing.T) {
 	var buf bytes.Buffer
-	logger = zerolog.New(&buf).Level(zerolog.InfoLevel).Hook(traceHook{})
+	t.Cleanup(func() { local.Store(nil) })
+	local.Store(&Output{Logger: zerolog.New(&buf).Level(zerolog.InfoLevel).Hook(traceHook{})})
 	ctx := xtrace.WithIncomingTrace(nil, "trace-from-ctx")
 	Info().Ctx(ctx).Msg("with-trace")
 	if !strings.Contains(buf.String(), "trace-from-ctx") {

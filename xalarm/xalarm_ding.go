@@ -5,17 +5,14 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/bytedance/sonic"
-	"github.com/cloudwego/hertz/pkg/protocol"
-	"github.com/cloudwego/hertz/pkg/protocol/consts"
-	"github.com/l417325749/go-basic/xhttp"
-	"github.com/l417325749/go-basic/xlog"
 	"github.com/l417325749/go-basic/xtrace"
 )
 
@@ -31,7 +28,7 @@ func newDing(b *baseBuilder) notifier {
 	}
 }
 
-func (d *dingBuilder) SendDo() {
+func (d *dingBuilder) send(ctx context.Context) error {
 	sign := d.generateSign(d.conf.Secret)
 
 	traceId := xtrace.GetTraceId(d.ctx)
@@ -55,8 +52,28 @@ func (d *dingBuilder) SendDo() {
 		},
 	}
 
-	ctx := context.WithoutCancel(d.ctx)
-	go d.sendRequest(ctx, d.conf.Token, sign, payload)
+	params := url.Values{
+		"access_token": {d.conf.Token},
+		"timestamp":    {d.timestamp},
+		"sign":         {sign},
+	}
+	return sendBot(ctx, "https://oapi.dingtalk.com/robot/send?"+params.Encode(), payload, checkDingResponse)
+}
+
+func checkDingResponse(body []byte) error {
+	var resp struct {
+		ErrCode *int `json:"errcode"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return errors.New("钉钉机器人响应 JSON 无效")
+	}
+	if resp.ErrCode == nil {
+		return errors.New("钉钉机器人响应缺少 errcode")
+	}
+	if *resp.ErrCode != 0 {
+		return fmt.Errorf("钉钉机器人拒绝告警，errcode=%d", *resp.ErrCode)
+	}
+	return nil
 }
 
 func dingColor(template string) string {
@@ -78,41 +95,5 @@ func (d *dingBuilder) generateSign(secret string) string {
 	if _, err := h.Write([]byte(signStr)); err != nil {
 		return ""
 	}
-	return url.QueryEscape(base64.StdEncoding.EncodeToString(h.Sum(nil)))
-}
-
-func (d *dingBuilder) sendRequest(ctx context.Context, token, sign string, payload map[string]any) {
-	if xhttp.DefaultHertzClient == nil {
-		xlog.Error().Ctx(ctx).Msg("hertz client 未初始化，钉钉告警未发送")
-		return
-	}
-	req, res := protocol.AcquireRequest(), protocol.AcquireResponse()
-	defer func() {
-		protocol.ReleaseRequest(req)
-		protocol.ReleaseResponse(res)
-	}()
-
-	params := url.Values{
-		"access_token": {token},
-		"timestamp":    {d.timestamp},
-		"sign":         {sign},
-	}
-	body, err := sonic.Marshal(payload)
-	if err != nil {
-		xlog.Error().Ctx(ctx).Err(err).Msg("钉钉告警序列化失败")
-		return
-	}
-
-	req.SetMethod(consts.MethodPost)
-	req.Header.SetContentTypeBytes([]byte("application/json"))
-	req.Header.SetUserAgentBytes(nil)
-	req.SetRequestURI("https://oapi.dingtalk.com/robot/send")
-	req.SetQueryString(params.Encode())
-	req.SetBody(body)
-
-	if err = xhttp.DefaultHertzClient.DoTimeout(ctx, req, res, time.Second*3); err != nil {
-		xlog.Error().Ctx(ctx).Err(err).Msg("钉钉告警发送失败")
-		return
-	}
-	checkBotResponse(ctx, res.StatusCode(), res.Body())
+	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }

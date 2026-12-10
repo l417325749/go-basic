@@ -2,7 +2,6 @@ package xhttp
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol"
 	"github.com/dromara/carbon/v2"
 	"github.com/hertz-contrib/sse"
+	"github.com/l417325749/go-basic/xconf"
 	"github.com/l417325749/go-basic/xlog"
 	"github.com/l417325749/go-basic/xtrace"
 )
@@ -24,18 +24,40 @@ var (
 
 func InitDefaultHertzClient() error {
 	once.Do(func() {
-		if err := initDefaultHertzClient(); err != nil {
-			initErr = err
-			return
+		clients, err := OpenHertz(xconf.Get)
+		if err == nil {
+			clients.Install()
 		}
-		initErr = initDefaultHertzSseClient()
+		initErr = err
 	})
 	return initErr
 }
 
-func initDefaultHertzClient() error {
-	var err error
-	DefaultHertzClient, err = client.NewClient(
+// HertzClients owns the HTTP and SSE transports for a runtime.
+type HertzClients struct {
+	Client       *client.Client
+	SSE          *sse.Client
+	sseTransport *client.Client
+}
+
+func (c *HertzClients) Close() error {
+	c.Client.CloseIdleConnections()
+	c.sseTransport.CloseIdleConnections()
+	return nil
+}
+
+// Install publishes the compatibility variables during application startup.
+func (c *HertzClients) Install() func() {
+	previous, previousSSE := DefaultHertzClient, DefaultHertzSseClient
+	DefaultHertzClient, DefaultHertzSseClient = c.Client, c.SSE
+	return func() {
+		DefaultHertzClient, DefaultHertzSseClient = previous, previousSSE
+	}
+}
+
+// OpenHertz builds the transports without changing global clients.
+func OpenHertz(get func(string) any) (*HertzClients, error) {
+	httpClient, err := client.NewClient(
 		client.WithDialer(standard.NewDialer()),
 		client.WithNoDefaultUserAgentHeader(true),
 		client.WithMaxConnWaitTimeout(time.Second*10),
@@ -47,36 +69,32 @@ func initDefaultHertzClient() error {
 		client.WithWriteTimeout(time.Second*30),
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	DefaultHertzClient.Use(func(next client.Endpoint) client.Endpoint {
+	httpClient.Use(func(next client.Endpoint) client.Endpoint {
 		return func(ctx context.Context, req *protocol.Request, resp *protocol.Response) (err error) {
 			startTime := time.Now()
 			err = next(ctx, req, resp)
 			event := xlog.Debug()
-			msg := "http_request_ok"
+			status, msg := resp.StatusCode(), "http_request_ok"
 			if err != nil {
-				event = xlog.Error().Err(err)
-				msg = "http_request_fail"
+				event = xlog.Error().Str("error_type", errorType(err))
+				status, msg = 0, "http_request_fail"
+			}
+			if event.Enabled() && logBodyEnabled(get) {
+				event.Str("reqBody", logBody(req.Body())).Str("respBody", logBody(resp.Body()))
 			}
 			event.Ctx(ctx).
 				Str(xtrace.RequestStartTime, carbon.CreateFromStdTime(startTime).ToDateTimeMicroString()).
 				Float64(xtrace.SingleUseTime, xtrace.CostTime(startTime)).
 				Str("requestURL", redactURL(string(req.URI().FullURI()))).
-				Str("requestHost", string(req.Host())).
-				Str("headers", redactHertzHeaders(&req.Header)).
-				Str("reqBody", truncateBytes(req.Body())).
-				Str("respBody", truncateBytes(resp.Body())).
-				Int("statusCode", resp.StatusCode()).
+				Bytes("method", req.Method()).
+				Int("statusCode", status).
 				Msg(msg)
 			return err
 		}
 	})
-	return nil
-}
-
-func initDefaultHertzSseClient() error {
 	hertzCli, err := client.NewClient(
 		client.WithDialer(standard.NewDialer()),
 		client.WithDialTimeout(time.Second*3),
@@ -84,23 +102,14 @@ func initDefaultHertzSseClient() error {
 		client.WithWriteTimeout(time.Second*30),
 	)
 	if err != nil {
-		return err
+		httpClient.CloseIdleConnections()
+		return nil, err
 	}
-	DefaultHertzSseClient, err = sse.NewClientWithOptions(sse.WithHertzClient(hertzCli))
-	return err
-}
-
-func redactHertzHeaders(h *protocol.RequestHeader) string {
-	var b strings.Builder
-	h.VisitAll(func(key, value []byte) {
-		v := string(value)
-		if isSensitiveHeader(string(key)) {
-			v = "***"
-		}
-		b.Write(key)
-		b.WriteString(": ")
-		b.WriteString(v)
-		b.WriteByte('\n')
-	})
-	return b.String()
+	sseClient, err := sse.NewClientWithOptions(sse.WithHertzClient(hertzCli))
+	if err != nil {
+		httpClient.CloseIdleConnections()
+		hertzCli.CloseIdleConnections()
+		return nil, err
+	}
+	return &HertzClients{Client: httpClient, SSE: sseClient, sseTransport: hertzCli}, nil
 }

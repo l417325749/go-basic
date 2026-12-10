@@ -2,60 +2,60 @@ package xhttp
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/l417325749/go-basic/xlog"
 	"github.com/l417325749/go-basic/xtrace"
-	"github.com/spf13/cast"
 	"resty.dev/v3"
 )
 
-var DefaultRestyClient *resty.Client
+var DefaultRestyClient = resty.New().
+	SetTimeout(10*time.Second).
+	SetHeader("User-Agent", "").
+	OnSuccess(func(_ *resty.Client, response *resty.Response) {
+		logResty(response.Request, response, nil)
+	}).
+	OnError(func(request *resty.Request, err error) {
+		var response *resty.Response
+		var wrapped *resty.ResponseError
+		if errors.As(err, &wrapped) {
+			response = wrapped.Response
+			err = wrapped.Err
+		}
+		logResty(request, response, err)
+	})
 
-func init() {
-	initDefaultRestyClient()
-}
-
-func initDefaultRestyClient() {
-	DefaultRestyClient = resty.New().
-		SetTimeout(time.Second*10).
-		SetHeader("User-Agent", "").
-		OnSuccess(func(_ *resty.Client, rr *resty.Response) {
-			ctx := context.Background()
-			var requestURL string
-			var headers any
-			var reqBody any
-			if rr != nil && rr.Request != nil {
-				ctx = rr.Request.Context()
-				requestURL = redactURL(rr.Request.URL)
-				headers = redactHTTPHeader(rr.Request.Header)
-				reqBody = logValue(rr.Request.Body)
-			}
-			xlog.Debug().Ctx(ctx).
-				Float64(xtrace.SingleUseTime, cast.ToFloat64(rr.Duration().Milliseconds())/1000).
-				Str("requestURL", requestURL).
-				Any("headers", headers).
-				Any("reqBody", reqBody).
-				Str("respBody", truncateStr(rr.String(), maxLogBody)).
-				Int("statusCode", rr.StatusCode()).
-				Msg("http_request_ok")
-		}).
-		OnError(func(req *resty.Request, err error) {
-			ctx := context.Background()
-			var requestURL string
-			var headers any
-			var reqBody any
-			if req != nil {
-				ctx = req.Context()
-				requestURL = redactURL(req.URL)
-				headers = redactHTTPHeader(req.Header)
-				reqBody = logValue(req.Body)
-			}
-			xlog.Error().Ctx(ctx).
-				Err(err).
-				Str("requestURL", requestURL).
-				Any("headers", headers).
-				Any("reqBody", reqBody).
-				Msg("http_request_fail")
-		})
+func logResty(request *resty.Request, response *resty.Response, err error) {
+	event := xlog.Debug()
+	message := "http_request_ok"
+	if err != nil {
+		event = xlog.Error().Str("error_type", errorType(err))
+		message = "http_request_fail"
+	}
+	if !event.Enabled() {
+		return
+	}
+	ctx := context.Background()
+	bodyEnabled := defaultLogBody()
+	var duration time.Duration
+	var status int
+	if request != nil {
+		ctx = request.Context()
+		event.Str("requestURL", redactURL(request.URL)).Str("method", request.Method)
+		if !request.Time.IsZero() {
+			duration = time.Since(request.Time)
+		}
+		if bodyEnabled {
+			event.Str("reqBody", logValue(request.Body))
+		}
+	}
+	if response != nil {
+		duration, status = response.Duration(), response.StatusCode()
+		if bodyEnabled {
+			event.Str("respBody", logBody(response.Bytes()))
+		}
+	}
+	event.Ctx(ctx).Float64(xtrace.SingleUseTime, duration.Seconds()).
+		Int("statusCode", status).Msg(message)
 }

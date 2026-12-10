@@ -1,12 +1,17 @@
 package xmysql
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
+	mysqlDriver "github.com/go-sql-driver/mysql"
+	"github.com/l417325749/go-basic/internal/defaults"
 	"github.com/l417325749/go-basic/xconf"
 	"github.com/mitchellh/mapstructure"
 	"gorm.io/driver/mysql"
@@ -36,16 +41,44 @@ var (
 	initErr   error
 )
 
-func initDB(group string, config dBConfig) (*gorm.DB, error) {
+func initDB(ctx context.Context, config dBConfig, pools *[]*sql.DB) (*gorm.DB, error) {
 	if config.Master == "" {
-		return nil, fmt.Errorf("master configuration is required for group %s", group)
+		return nil, errors.New("master configuration is required")
 	}
 	slow := config.SlowThreshold
 	if slow <= 0 {
 		slow = defaultSlowThreshold
 	}
 
-	db, err := gorm.Open(mysql.Open(config.Master), &gorm.Config{
+	openPool := func(dsn string) (gorm.Dialector, error) {
+		cfg, err := mysqlDriver.ParseDSN(dsn)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Timeout == 0 {
+			cfg.Timeout = 5 * time.Second
+		}
+		if cfg.ReadTimeout == 0 {
+			cfg.ReadTimeout = 5 * time.Second
+		}
+		connector, err := mysqlDriver.NewConnector(cfg)
+		if err != nil {
+			return nil, err
+		}
+		pool := sql.OpenDB(connector)
+		*pools = append(*pools, pool)
+		applySQLPool(pool, config)
+		if err := pool.PingContext(ctx); err != nil {
+			return nil, err
+		}
+		return mysql.New(mysql.Config{Conn: pool}), nil
+	}
+	master, err := openPool(config.Master)
+	if err != nil {
+		return nil, fmt.Errorf("connect master: %w", err)
+	}
+	db, err := gorm.Open(master, &gorm.Config{
+		DisableAutomaticPing:   true,
 		SkipDefaultTransaction: true,
 		PrepareStmt:            true,
 		Logger: &DbLog{
@@ -54,36 +87,28 @@ func initDB(group string, config dBConfig) (*gorm.DB, error) {
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to database for group %s: %w", group, err)
+		return nil, fmt.Errorf("initialize master: %w", err)
 	}
 
 	if len(config.Slaves) > 0 {
 		replicas := make([]gorm.Dialector, 0, len(config.Slaves))
-		for _, slave := range config.Slaves {
-			replicas = append(replicas, mysql.Open(slave))
+		for i, slave := range config.Slaves {
+			replica, err := openPool(slave)
+			if err != nil {
+				return nil, fmt.Errorf("connect replica %d: %w", i+1, err)
+			}
+			replicas = append(replicas, replica)
 		}
 		resolver := dbresolver.Register(dbresolver.Config{
-			Sources: []gorm.Dialector{mysql.New(mysql.Config{
-				DSN: config.Master,
-			})},
 			Replicas:          replicas,
 			Policy:            dbresolver.RandomPolicy{},
 			TraceResolverMode: true,
 		})
-		applyResolverPool(resolver, config)
 		if err = db.Use(resolver); err != nil {
-			if sqlDB, dbErr := db.DB(); dbErr == nil {
-				_ = sqlDB.Close()
-			}
-			return nil, fmt.Errorf("failed to configure slaves for group %s: %w", group, err)
+			return nil, fmt.Errorf("initialize replicas: %w", err)
 		}
 	}
 
-	sqlDB, err := db.DB()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get underlying *sql.DB instance: %w", err)
-	}
-	applySQLPool(sqlDB, config)
 	return db, nil
 }
 
@@ -102,21 +127,6 @@ func applySQLPool(sqlDB *sql.DB, config dBConfig) {
 	}
 }
 
-func applyResolverPool(resolver *dbresolver.DBResolver, config dBConfig) {
-	if config.MaxIdleConns > 0 {
-		resolver.SetMaxIdleConns(config.MaxIdleConns)
-	}
-	if config.MaxOpenConns > 0 {
-		resolver.SetMaxOpenConns(config.MaxOpenConns)
-	}
-	if config.ConnMaxIdleTime > 0 {
-		resolver.SetConnMaxIdleTime(config.ConnMaxIdleTime)
-	}
-	if config.ConnMaxLifetime > 0 {
-		resolver.SetConnMaxLifetime(config.ConnMaxLifetime)
-	}
-}
-
 func Init() error {
 	once.Do(func() {
 		initErr = setup()
@@ -125,29 +135,75 @@ func Init() error {
 }
 
 func setup() error {
-	raw := xconf.Get("mysql")
+	loaded, err := Open(context.Background(), xconf.Get("mysql"))
+	mu.Lock()
+	instances = loaded.instances
+	mu.Unlock()
+	return err
+}
+
+// Pools owns all primary and replica pools opened for one configuration.
+type Pools struct {
+	instances map[string]*gorm.DB
+	pools     []*sql.DB
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (p *Pools) Get(name string) (*gorm.DB, bool) {
+	db, ok := p.instances[name]
+	return db, ok
+}
+
+func (p *Pools) Close() error {
+	p.closeOnce.Do(func() { p.closeErr = closePools(p.pools) })
+	return p.closeErr
+}
+
+func closePools(pools []*sql.DB) error {
+	var errs []error
+	for _, pool := range slices.Backward(pools) {
+		if err := pool.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Open returns the successfully opened groups even if another group fails.
+// The caller owns the returned pools on both success and failure.
+func Open(ctx context.Context, raw any) (*Pools, error) {
+	loaded := &Pools{instances: make(map[string]*gorm.DB)}
 	if raw == nil {
-		return nil
+		return loaded, nil
 	}
 	var dBConfigs map[string]dBConfig
-	if err := mapstructure.Decode(raw, &dBConfigs); err != nil {
-		return fmt.Errorf("解析 mysql 配置: %w", err)
+	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+		Result: &dBConfigs, DecodeHook: mapstructure.StringToTimeDurationHookFunc(),
+	})
+	if err != nil {
+		return loaded, err
+	}
+	if err := decoder.Decode(raw); err != nil {
+		return loaded, fmt.Errorf("解析 mysql 配置: %w", err)
 	}
 
 	var errs []error
-	loaded := make(map[string]*gorm.DB, len(dBConfigs))
-	for group, mysqlConf := range dBConfigs {
-		db, err := initDB(group, mysqlConf)
+	for _, group := range slices.Sorted(maps.Keys(dBConfigs)) {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		var pools []*sql.DB
+		db, err := initDB(ctx, dBConfigs[group], &pools)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("初始化数据库组 %s: %w", group, err))
+			errs = append(errs, fmt.Errorf("初始化数据库组 %s: %w", group, errors.Join(err, closePools(pools))))
 			continue
 		}
-		loaded[group] = db
+		loaded.instances[group] = db
+		loaded.pools = append(loaded.pools, pools...)
 	}
-	mu.Lock()
-	instances = loaded
-	mu.Unlock()
-	return errors.Join(errs...)
+	return loaded, errors.Join(errs...)
 }
 
 func GetDefaultInstance() *gorm.DB {
@@ -155,9 +211,7 @@ func GetDefaultInstance() *gorm.DB {
 }
 
 func GetInstance(name string) *gorm.DB {
-	mu.RLock()
-	defer mu.RUnlock()
-	db, exists := instances[name]
+	db, exists := getInstance(name)
 	if !exists {
 		panic(fmt.Sprintf("数据库实例 %s 不存在", name))
 	}
@@ -165,8 +219,16 @@ func GetInstance(name string) *gorm.DB {
 }
 
 func HasInstance(name string) bool {
+	_, exists := getInstance(name)
+	return exists
+}
+
+func getInstance(name string) (*gorm.DB, bool) {
+	if pools, ok := defaults.Get[*Pools]("mysql"); ok {
+		return pools.Get(name)
+	}
 	mu.RLock()
 	defer mu.RUnlock()
-	_, exists := instances[name]
-	return exists
+	db, exists := instances[name]
+	return db, exists
 }

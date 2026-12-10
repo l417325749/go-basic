@@ -1,34 +1,40 @@
 package xconf
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"sync"
 
+	"github.com/l417325749/go-basic/internal/defaults"
+	"github.com/l417325749/go-basic/internal/nacosconfig"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
-	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
 )
 
 var (
-	viperInstance *viper.Viper
-	once          sync.Once
-	initErr       error
-	syncMap       sync.Map
-	nacosConf     *nacosConfig
+	once    sync.Once
+	initErr error
+	local   Store
 )
 
+// Store holds configuration and owns its remote listener.
+type Store struct {
+	values    sync.Map
+	client    config_client.IConfigClient
+	listeners []vo.ConfigParam
+	closeOnce sync.Once
+	closeErr  error
+}
+
 type nacosConfig struct {
-	Host        string `mapstructure:"host"`
-	GRPCPort    uint64 `mapstructure:"grpc_port"`
-	NamespaceID string `mapstructure:"namespace_id"`
-	LogDir      string `mapstructure:"log_dir"`
-	CacheDir    string `mapstructure:"cache_dir"`
-	LogLevel    string `mapstructure:"log_level"`
-	Configs     []struct {
+	nacosconfig.Connection `mapstructure:",squash"`
+	Configs                []struct {
 		DataKey string `mapstructure:"data_key"`
 		DataID  string `mapstructure:"data_id"`
 		Group   string `mapstructure:"group"`
@@ -36,29 +42,86 @@ type nacosConfig struct {
 }
 
 func Get(key string) any {
-	value, _ := syncMap.Load(key)
-	return value
+	if store, ok := defaults.Get[*Store]("config"); ok {
+		return store.Get(key)
+	}
+	return local.Get(key)
+}
+
+func (s *Store) Get(key string) any {
+	value, ok := s.values.Load(key)
+	if !ok || value == nil {
+		return nil
+	}
+	return clone(reflect.ValueOf(value)).Interface()
+}
+
+func clone(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Interface:
+		if !v.IsNil() {
+			return clone(v.Elem())
+		}
+	case reflect.Map:
+		if !v.IsNil() {
+			copy := reflect.MakeMapWithSize(v.Type(), v.Len())
+			for iter := v.MapRange(); iter.Next(); {
+				copy.SetMapIndex(iter.Key(), clone(iter.Value()))
+			}
+			return copy
+		}
+	case reflect.Slice:
+		if !v.IsNil() {
+			copy := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+			for i := range v.Len() {
+				copy.Index(i).Set(clone(v.Index(i)))
+			}
+			return copy
+		}
+	}
+	return v
 }
 
 func Init() error {
 	once.Do(func() {
-		initErr = setup()
+		initErr = local.load(context.Background())
+		if initErr != nil {
+			initErr = errors.Join(initErr, local.Close())
+		}
 	})
 	return initErr
 }
 
-func setup() error {
-	viperInstance = viper.New()
-	if err := initFileConfig(); err != nil {
-		return err
+// Open loads an independent configuration store.
+func Open(ctx context.Context) (*Store, error) {
+	s := &Store{}
+	if err := s.load(ctx); err != nil {
+		return nil, errors.Join(err, s.Close())
 	}
-	if _, err := initNacosConfig(); err != nil {
-		return err
-	}
-	return nil
+	return s, nil
 }
 
-func initFileConfig() error {
+func (s *Store) Close() error {
+	s.closeOnce.Do(func() {
+		if s.client != nil {
+			var errs []error
+			for _, listener := range s.listeners {
+				if err := s.client.CancelListenConfig(listener); err != nil {
+					errs = append(errs, fmt.Errorf("cancel Nacos listener %s: %w", listener.DataId, err))
+				}
+			}
+			s.client.CloseClient()
+			s.closeErr = errors.Join(errs...)
+		}
+	})
+	return s.closeErr
+}
+
+func (s *Store) load(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	viperInstance := viper.New()
 	viperInstance.AddConfigPath("conf")
 	viperInstance.SetConfigName("conf")
 	viperInstance.SetConfigType("yaml")
@@ -67,76 +130,62 @@ func initFileConfig() error {
 		return fmt.Errorf("读取配置文件: %w", err)
 	}
 	for k, v := range viperInstance.AllSettings() {
-		syncMap.Store(k, v)
+		s.values.Store(k, v)
 	}
-	return nil
+	return s.initNacosConfig(ctx, viperInstance.Sub("nacos"))
 }
 
-func initNacosConfig() (config_client.IConfigClient, error) {
-	sub := viperInstance.Sub("nacos")
+func (s *Store) initNacosConfig(ctx context.Context, sub *viper.Viper) error {
 	if sub == nil {
-		return nil, nil
+		return nil
 	}
 	cfg := &nacosConfig{}
 	if err := sub.Unmarshal(cfg); err != nil {
-		return nil, fmt.Errorf("解析 nacos 配置: %w", err)
+		return fmt.Errorf("解析 nacos 配置: %w", err)
 	}
-	if cfg.Host == "" {
-		return nil, nil
+	if cfg.Host == "" || len(cfg.Configs) == 0 {
+		return nil
 	}
-	nacosConf = cfg
-
-	serverConfigs := []constant.ServerConfig{
-		{
-			IpAddr:   nacosConf.Host,
-			GrpcPort: nacosConf.GRPCPort,
-		},
-	}
-	clientConfig := constant.ClientConfig{
-		NamespaceId:         nacosConf.NamespaceID,
-		TimeoutMs:           5000,
-		NotLoadCacheAtStart: true,
-		LogDir:              nacosConf.LogDir,
-		CacheDir:            nacosConf.CacheDir,
-		LogLevel:            nacosConf.LogLevel,
-	}
-	client, err := clients.NewConfigClient(vo.NacosClientParam{
-		ClientConfig:  &clientConfig,
-		ServerConfigs: serverConfigs,
-	})
+	client, err := clients.NewConfigClient(cfg.ClientParam())
 	if err != nil {
-		return nil, err
+		return err
 	}
+	s.client = client
 
-	for _, c := range nacosConf.Configs {
+	for _, c := range cfg.Configs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		dataKey, dataID, group := c.DataKey, c.DataID, c.Group
 		content, err := client.GetConfig(vo.ConfigParam{
 			DataId: dataID,
 			Group:  group,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("拉取 nacos 配置 %s: %w", dataID, err)
+			return fmt.Errorf("拉取 nacos 配置 %s: %w", dataID, err)
 		}
-		if err = storeYAML(dataKey, content); err != nil {
-			return nil, fmt.Errorf("解析 nacos 配置 %s: %w", dataID, err)
+		if err = s.storeYAML(dataKey, content); err != nil {
+			return fmt.Errorf("解析 nacos 配置 %s: %w", dataID, err)
 		}
-		if err = client.ListenConfig(vo.ConfigParam{
+		listener := vo.ConfigParam{
 			DataId: dataID,
 			Group:  group,
 			OnChange: func(_, _, dataId, data string) {
-				if err := storeYAML(dataKey, data); err != nil {
+				if err := s.storeYAML(dataKey, data); err != nil {
 					fmt.Fprintf(os.Stderr, "nacos 配置解析失败 dataId=%s: %v\n", dataId, err)
 				}
 			},
-		}); err != nil {
-			return nil, fmt.Errorf("监听 nacos 配置 %s: %w", dataID, err)
 		}
+		if err = client.ListenConfig(listener); err != nil {
+			return fmt.Errorf("监听 nacos 配置 %s: %w", dataID, err)
+		}
+		s.listeners = append(s.listeners, vo.ConfigParam{DataId: dataID, Group: group})
 	}
-	return client, nil
+	return ctx.Err()
 }
 
 // storeYAML 每次解析到新 map 再替换，避免旧字段残留，也避免和读取方并发改同一张 map。
-func storeYAML(key, data string) error {
+func (s *Store) storeYAML(key, data string) error {
 	var parsed map[string]any
 	if err := yaml.Unmarshal([]byte(data), &parsed); err != nil {
 		return err
@@ -144,6 +193,6 @@ func storeYAML(key, data string) error {
 	if parsed == nil {
 		parsed = map[string]any{}
 	}
-	syncMap.Store(key, parsed)
+	s.values.Store(key, parsed)
 	return nil
 }

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/l417325749/go-basic/internal/defaults"
 	"github.com/l417325749/go-basic/xconf"
 	"github.com/mitchellh/mapstructure"
 	"github.com/redis/go-redis/v9"
@@ -24,6 +27,7 @@ type redisConfig struct {
 	WriteTimeout   time.Duration `mapstructure:"write_timeout"`
 	PoolTimeout    time.Duration `mapstructure:"pool_timeout"`
 	LogEnabled     bool          `mapstructure:"log_enabled"`
+	LogArgs        bool          `mapstructure:"log_args"`
 }
 
 var (
@@ -33,32 +37,32 @@ var (
 	initErr   error
 )
 
-func initRedisClient(group string, config redisConfig) (*redis.Client, error) {
+func initRedisClient(ctx context.Context, group string, config redisConfig) (*redis.Client, error) {
 	if config.Addr == "" {
 		return nil, fmt.Errorf("redis 地址配置为 group %s 必填", group)
 	}
 
 	client := redis.NewClient(&redis.Options{
-		Addr:           config.Addr,
-		Password:       config.Password,
-		DB:             config.DB,
-		MinIdleConns:   config.MinIdleConns,
-		MaxIdleConns:   config.MaxIdleConns,
-		MaxActiveConns: config.MaxActiveConns,
-		DialTimeout:    orDefault(config.DialTimeout, 3*time.Second),
-		ReadTimeout:    orDefault(config.ReadTimeout, 3*time.Second),
-		WriteTimeout:   orDefault(config.WriteTimeout, 3*time.Second),
-		PoolTimeout:    orDefault(config.PoolTimeout, 4*time.Second),
+		Addr:                  config.Addr,
+		Password:              config.Password,
+		DB:                    config.DB,
+		MinIdleConns:          config.MinIdleConns,
+		MaxIdleConns:          config.MaxIdleConns,
+		MaxActiveConns:        config.MaxActiveConns,
+		DialTimeout:           orDefault(config.DialTimeout, 3*time.Second),
+		ReadTimeout:           orDefault(config.ReadTimeout, 3*time.Second),
+		WriteTimeout:          orDefault(config.WriteTimeout, 3*time.Second),
+		PoolTimeout:           orDefault(config.PoolTimeout, 4*time.Second),
+		ContextTimeoutEnabled: true,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if err := client.Ping(ctx).Err(); err != nil {
-		_ = client.Close()
-		return nil, fmt.Errorf("无法连接到 Redis 实例 %s: %w", group, err)
+		return nil, fmt.Errorf("无法连接到 Redis 实例 %s: %w", group, errors.Join(err, client.Close()))
 	}
 	if config.LogEnabled {
-		client.AddHook(HookLog{})
+		client.AddHook(HookLog{LogArgs: config.LogArgs})
 	}
 	return client, nil
 }
@@ -71,29 +75,72 @@ func Init() error {
 }
 
 func setup() error {
-	raw := xconf.Get("redis")
+	loaded, err := Open(context.Background(), xconf.Get("redis"))
+	mu.Lock()
+	instances = loaded.instances
+	mu.Unlock()
+	return err
+}
+
+// Clients owns the Redis clients opened for one configuration.
+type Clients struct {
+	instances map[string]*redis.Client
+	order     []string
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *Clients) Get(name string) (*redis.Client, bool) {
+	client, ok := c.instances[name]
+	return client, ok
+}
+
+func (c *Clients) Close() error {
+	c.closeOnce.Do(func() {
+		var errs []error
+		for _, name := range slices.Backward(c.order) {
+			if err := c.instances[name].Close(); err != nil {
+				errs = append(errs, fmt.Errorf("redis %s: %w", name, err))
+			}
+		}
+		c.closeErr = errors.Join(errs...)
+	})
+	return c.closeErr
+}
+
+// Open returns the successfully opened groups even if another group fails.
+// The caller owns the returned clients on both success and failure.
+func Open(ctx context.Context, raw any) (*Clients, error) {
+	loaded := &Clients{instances: make(map[string]*redis.Client)}
 	if raw == nil {
-		return nil
+		return loaded, nil
 	}
 	var redisConfigs map[string]redisConfig
-	if err := mapstructure.Decode(raw, &redisConfigs); err != nil {
-		return fmt.Errorf("解析 redis 配置: %w", err)
+	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+		Result: &redisConfigs, DecodeHook: mapstructure.StringToTimeDurationHookFunc(),
+	})
+	if err != nil {
+		return loaded, err
+	}
+	if err := decoder.Decode(raw); err != nil {
+		return loaded, fmt.Errorf("解析 redis 配置: %w", err)
 	}
 
 	var errs []error
-	loaded := make(map[string]*redis.Client, len(redisConfigs))
-	for rg, rc := range redisConfigs {
-		client, err := initRedisClient(rg, rc)
+	for _, rg := range slices.Sorted(maps.Keys(redisConfigs)) {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		client, err := initRedisClient(ctx, rg, redisConfigs[rg])
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		loaded[rg] = client
+		loaded.instances[rg] = client
+		loaded.order = append(loaded.order, rg)
 	}
-	mu.Lock()
-	instances = loaded
-	mu.Unlock()
-	return errors.Join(errs...)
+	return loaded, errors.Join(errs...)
 }
 
 func GetDefaultInstance() *redis.Client {
@@ -101,9 +148,7 @@ func GetDefaultInstance() *redis.Client {
 }
 
 func GetInstance(name string) *redis.Client {
-	mu.RLock()
-	defer mu.RUnlock()
-	db, exists := instances[name]
+	db, exists := getInstance(name)
 	if !exists {
 		panic(fmt.Sprintf("redis 实例 %s 不存在", name))
 	}
@@ -111,10 +156,18 @@ func GetInstance(name string) *redis.Client {
 }
 
 func HasInstance(name string) bool {
+	_, exists := getInstance(name)
+	return exists
+}
+
+func getInstance(name string) (*redis.Client, bool) {
+	if clients, ok := defaults.Get[*Clients]("redis"); ok {
+		return clients.Get(name)
+	}
 	mu.RLock()
 	defer mu.RUnlock()
-	_, exists := instances[name]
-	return exists
+	client, exists := instances[name]
+	return client, exists
 }
 
 func orDefault(d, fallback time.Duration) time.Duration {

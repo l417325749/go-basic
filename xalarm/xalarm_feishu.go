@@ -5,15 +5,14 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/bytedance/sonic"
-	"github.com/cloudwego/hertz/pkg/protocol"
-	"github.com/cloudwego/hertz/pkg/protocol/consts"
-	"github.com/l417325749/go-basic/xhttp"
-	"github.com/l417325749/go-basic/xlog"
 	"github.com/l417325749/go-basic/xtrace"
 )
 
@@ -29,7 +28,7 @@ func newFeishu(b *baseBuilder) notifier {
 	}
 }
 
-func (f *feishuBuilder) SendDo() {
+func (f *feishuBuilder) send(ctx context.Context) error {
 	sign := f.generateSign(f.conf.Secret)
 
 	traceId := xtrace.GetTraceId(f.ctx)
@@ -68,8 +67,30 @@ func (f *feishuBuilder) SendDo() {
 		},
 	}
 
-	ctx := context.WithoutCancel(f.ctx)
-	go f.sendRequest(ctx, f.conf.Token, payload)
+	return sendBot(ctx, "https://open.feishu.cn/open-apis/bot/v2/hook/"+url.PathEscape(f.conf.Token), payload, checkFeishuResponse)
+}
+
+func checkFeishuResponse(body []byte) error {
+	var resp struct {
+		Code       *int `json:"code"`
+		StatusCode *int `json:"StatusCode"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return errors.New("飞书机器人响应 JSON 无效")
+	}
+	if resp.Code != nil {
+		if *resp.Code != 0 {
+			return fmt.Errorf("飞书机器人拒绝告警，code=%d", *resp.Code)
+		}
+		return nil
+	}
+	if resp.StatusCode == nil {
+		return errors.New("飞书机器人响应缺少 code 或 StatusCode")
+	}
+	if *resp.StatusCode != 0 {
+		return fmt.Errorf("飞书机器人拒绝告警，StatusCode=%d", *resp.StatusCode)
+	}
+	return nil
 }
 
 func (f *feishuBuilder) generateSign(secret string) string {
@@ -79,34 +100,4 @@ func (f *feishuBuilder) generateSign(secret string) string {
 		return ""
 	}
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
-}
-
-func (f *feishuBuilder) sendRequest(ctx context.Context, token string, payload map[string]any) {
-	if xhttp.DefaultHertzClient == nil {
-		xlog.Error().Ctx(ctx).Msg("hertz client 未初始化，飞书告警未发送")
-		return
-	}
-	req, res := protocol.AcquireRequest(), protocol.AcquireResponse()
-	defer func() {
-		protocol.ReleaseRequest(req)
-		protocol.ReleaseResponse(res)
-	}()
-
-	body, err := sonic.Marshal(payload)
-	if err != nil {
-		xlog.Error().Ctx(ctx).Err(err).Msg("飞书告警序列化失败")
-		return
-	}
-
-	req.SetMethod(consts.MethodPost)
-	req.Header.SetContentTypeBytes([]byte("application/json"))
-	req.Header.SetUserAgentBytes(nil)
-	req.SetRequestURI("https://open.feishu.cn/open-apis/bot/v2/hook/" + token)
-	req.SetBody(body)
-
-	if err = xhttp.DefaultHertzClient.DoTimeout(ctx, req, res, time.Second*3); err != nil {
-		xlog.Error().Ctx(ctx).Err(err).Msg("飞书告警发送失败")
-		return
-	}
-	checkBotResponse(ctx, res.StatusCode(), res.Body())
 }

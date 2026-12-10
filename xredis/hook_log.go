@@ -13,7 +13,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-type HookLog struct{}
+type HookLog struct{ LogArgs bool }
 
 func (HookLog) DialHook(next redis.DialHook) redis.DialHook {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -21,11 +21,15 @@ func (HookLog) DialHook(next redis.DialHook) redis.DialHook {
 	}
 }
 
-func (HookLog) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+func (h HookLog) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		startTime := time.Now()
 		err := next(ctx, cmd)
-		logCmd(ctx, startTime, err, cmd.Name(), sanitizeArgs(cmd.Args()))
+		var args any
+		if h.LogArgs {
+			args = sanitizeArgs(cmd.Args())
+		}
+		logCmd(ctx, startTime, err, cmd.Name(), args)
 		return err
 	}
 }
@@ -46,13 +50,15 @@ func (HookLog) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.Process
 func logCmd(ctx context.Context, start time.Time, err error, name string, args any) {
 	event := xlog.Debug()
 	if err != nil {
-		event = xlog.Error().Err(err)
+		event = xlog.Error().Str("error_type", fmt.Sprintf("%T", err))
+	}
+	if args != nil {
+		event.Any("cmdArgs", args)
 	}
 	event.Ctx(ctx).
 		Str(xtrace.RequestStartTime, carbon.CreateFromStdTime(start).ToDateTimeMicroString()).
 		Float64(xtrace.SingleUseTime, xtrace.CostTime(start)).
 		Str("cmd", name).
-		Any("cmdArgs", args).
 		Msg("redisCmd")
 }
 

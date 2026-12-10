@@ -1,9 +1,15 @@
 package xalarm
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/l417325749/go-basic/xconf"
@@ -19,13 +25,12 @@ type config struct {
 }
 
 type baseBuilder struct {
-	ctx               context.Context
-	group             string
-	title             string
-	template          string
-	warnItemsOriginal []any
-	warnItems         []string
-	conf              config
+	ctx       context.Context
+	group     string
+	title     string
+	template  string
+	warnItems []string
+	conf      config
 }
 
 func New(ctx context.Context) *baseBuilder {
@@ -45,35 +50,65 @@ func (b *baseBuilder) SetTitle(title string) *baseBuilder {
 }
 
 func (b *baseBuilder) AppendItem(message map[string]any, title string) *baseBuilder {
-	b.warnItemsOriginal = append(b.warnItemsOriginal, title, message)
 	b.warnItems = append(b.warnItems, combiningItem(message, title))
 	return b
 }
 
 func (b *baseBuilder) logDebug() {
-	xlog.Debug().Ctx(b.ctx).
-		Str("title", b.title).
-		Strs("warnItems", b.warnItems).
-		Msg("alarm_skipped")
+	xlog.Debug().Ctx(b.ctx).Str("group", b.group).Msg("alarm_skipped")
 }
 
 func (b *baseBuilder) Send() {
+	ctx := context.WithoutCancel(b.ctx)
+	job, err := b.prepare(ctx)
+	if err != nil {
+		xlog.Error().Ctx(ctx).Err(err).Str("group", b.group).Msg("告警发送失败")
+		return
+	}
+	if job != nil {
+		go func() {
+			if err := job.send(ctx); err != nil {
+				xlog.Error().Ctx(ctx).Err(err).Msg("告警发送失败")
+			}
+		}()
+	}
+}
+
+// SendContext sends an enabled alarm and reports delivery errors.
+func (b *baseBuilder) SendContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = b.ctx
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	job, err := b.prepare(ctx)
+	if err != nil || job == nil {
+		return err
+	}
+	return job.send(ctx)
+}
+
+func (b *baseBuilder) prepare(ctx context.Context) (notifier, error) {
 	cfg, ok, err := resolveAlarm(xconf.Get("alarm"), b.group)
 	if err != nil {
-		xlog.Error().Ctx(b.ctx).Err(err).Str("group", b.group).Msg("告警配置解析失败")
-		return
+		return nil, fmt.Errorf("解析告警配置: %w", err)
 	}
 	if !ok {
 		b.logDebug()
-		return
+		return nil, nil
 	}
-	b.conf = cfg
-	factory, found := notifierFactories[b.conf.Type]
+	factory, found := notifierFactories[cfg.Type]
 	if !found {
-		xlog.Error().Ctx(b.ctx).Str("type", b.conf.Type).Msg("未知告警类型")
-		return
+		return nil, fmt.Errorf("未知告警类型 %q", cfg.Type)
 	}
-	factory(b).SendDo()
+	if cfg.Token == "" {
+		return nil, errors.New("告警 token 为空")
+	}
+	job := *b
+	job.ctx, job.conf = ctx, cfg
+	job.warnItems = append([]string(nil), b.warnItems...)
+	return factory(&job), nil
 }
 
 func resolveAlarm(raw any, group string) (config, bool, error) {
@@ -119,34 +154,42 @@ func (b *baseBuilder) SetTemplateGreen() *baseBuilder {
 	return b
 }
 
-type botResp struct {
-	ErrCode int    `json:"errcode"`
-	ErrMsg  string `json:"errmsg"`
-	Code    int    `json:"code"`
-	Msg     string `json:"msg"`
+var botClient = &http.Client{
+	Timeout:       3 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-func checkBotResponse(ctx context.Context, status int, body []byte) {
-	if status < 200 || status >= 300 {
-		xlog.Error().Ctx(ctx).Int("status", status).Str("body", string(body)).Msg("告警发送失败")
-		return
+func sendBot(ctx context.Context, endpoint string, payload map[string]any, checkResponse func([]byte) error) error {
+	body, err := sonic.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("序列化告警: %w", err)
 	}
-	var br botResp
-	if len(body) == 0 {
-		return
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return errors.New("创建告警请求失败")
 	}
-	if err := sonic.Unmarshal(body, &br); err != nil {
-		xlog.Error().Ctx(ctx).Err(err).Str("body", string(body)).Msg("告警响应解析失败")
-		return
+	req.Header.Set("Content-Type", "application/json")
+	res, err := botClient.Do(req)
+	if err != nil {
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = requestErr.Err
+		}
+		return fmt.Errorf("发送告警: %w", err)
 	}
-	if br.ErrCode != 0 || br.Code != 0 {
-		xlog.Error().Ctx(ctx).
-			Int("errcode", br.ErrCode).
-			Str("errmsg", br.ErrMsg).
-			Int("code", br.Code).
-			Str("msg", br.Msg).
-			Msg("告警发送失败")
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return fmt.Errorf("告警 HTTP 状态 %d", res.StatusCode)
 	}
+	const maxResponse = 64 * 1024
+	body, err = io.ReadAll(io.LimitReader(res.Body, maxResponse+1))
+	if err != nil {
+		return fmt.Errorf("读取告警响应: %w", err)
+	}
+	if len(body) > maxResponse {
+		return errors.New("告警响应超出大小限制")
+	}
+	return checkResponse(body)
 }
 
 func combiningItem(message map[string]any, title string) string {

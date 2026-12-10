@@ -7,7 +7,6 @@ import (
 	"io"
 	"mime/multipart"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -159,6 +158,21 @@ func (c *fastHttpClient) Post(ctx context.Context) *RequestBuilder {
 }
 
 func (b *RequestBuilder) Do() ([]byte, error) {
+	response, err := b.DoResponse()
+	if err != nil {
+		return nil, err
+	}
+	return response.Body, nil
+}
+
+// Response owns a copy of the response body.
+type Response struct {
+	StatusCode int
+	Body       []byte
+}
+
+// DoResponse returns HTTP status codes, including non-2xx codes, with their body.
+func (b *RequestBuilder) DoResponse() (*Response, error) {
 	req := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(req)
 	resp := fasthttp.AcquireResponse()
@@ -173,31 +187,27 @@ func (b *RequestBuilder) Do() ([]byte, error) {
 	}
 
 	startTime := time.Now()
-	if err := b.do(req, resp); err != nil {
-		xlog.Error().Ctx(b.ctx).
-			Str(xtrace.RequestStartTime, carbon.CreateFromStdTime(startTime).ToDateTimeMicroString()).
-			Float64(xtrace.SingleUseTime, xtrace.CostTime(startTime)).
-			Str("requestURL", redactURL(string(req.URI().FullURI()))).
-			Str("headers", redactFastHeaders(&req.Header)).
-			Str("reqBody", truncateBytes(req.Body())).
-			Int("statusCode", resp.StatusCode()).
-			Err(err).
-			Msg("http_request_fail")
-		return nil, err
+	err := b.do(req, resp)
+	event := xlog.Debug()
+	status, message := resp.StatusCode(), "http_request_ok"
+	if err != nil {
+		event = xlog.Error().Str("error_type", errorType(err))
+		status, message = 0, "http_request_fail"
 	}
-
-	body := append([]byte(nil), resp.Body()...)
-	xlog.Debug().Ctx(b.ctx).
+	if event.Enabled() && defaultLogBody() {
+		event.Str("reqBody", logBody(req.Body())).Str("respBody", logBody(resp.Body()))
+	}
+	event.Ctx(b.ctx).
 		Str(xtrace.RequestStartTime, carbon.CreateFromStdTime(startTime).ToDateTimeMicroString()).
 		Float64(xtrace.SingleUseTime, xtrace.CostTime(startTime)).
 		Str("requestURL", redactURL(string(req.URI().FullURI()))).
-		Bytes("requestHost", req.Host()).
-		Str("headers", redactFastHeaders(&req.Header)).
-		Str("reqBody", truncateBytes(req.Body())).
-		Str("respBody", truncateBytes(body)).
-		Int("statusCode", resp.StatusCode()).
-		Msg("http_request_ok")
-	return body, nil
+		Bytes("method", req.Header.Method()).
+		Int("statusCode", status).
+		Msg(message)
+	if err != nil {
+		return nil, err
+	}
+	return &Response{StatusCode: status, Body: append([]byte(nil), resp.Body()...)}, nil
 }
 
 func (b *RequestBuilder) do(req *fasthttp.Request, resp *fasthttp.Response) error {
@@ -328,19 +338,4 @@ func writeFormFile(writer *multipart.Writer, fieldName, filePath string) error {
 	}
 	_, err = io.Copy(w, file)
 	return err
-}
-
-func redactFastHeaders(h *fasthttp.RequestHeader) string {
-	var b strings.Builder
-	h.VisitAll(func(key, value []byte) {
-		v := string(value)
-		if isSensitiveHeader(string(key)) {
-			v = "***"
-		}
-		b.Write(key)
-		b.WriteString(": ")
-		b.WriteString(v)
-		b.WriteByte('\n')
-	})
-	return b.String()
 }
